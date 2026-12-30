@@ -34,6 +34,21 @@ interface AuthCodeRecord {
   resource?: string;
 }
 
+const LOOPBACK_REDIRECT_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const FORBIDDEN_REDIRECT_SCHEMES = new Set([
+  'javascript:',
+  'data:',
+  'vbscript:',
+  'file:',
+  'blob:',
+  'about:',
+  'mailto:',
+  'tel:',
+  'ws:',
+  'wss:',
+  'ftp:',
+]);
+
 /**
  * Starts a local loopback (`127.0.0.1:0`) OAuth 2.1 mock authorization server supporting:
  * - RFC 8414 `/.well-known/oauth-authorization-server` (with RFC 9207 `iss` parameter support)
@@ -106,12 +121,15 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
           return sendJson(res, 400, { error: 'invalid_client_metadata' });
         }
         const rec = body as Record<string, unknown>;
-        const redirectUris = Array.isArray(rec['redirect_uris'])
-          ? rec['redirect_uris'].filter((u): u is string => typeof u === 'string' && isValidRedirectUri(u))
-          : [];
-        if (redirectUris.length === 0) {
+        const rawUris = rec['redirect_uris'];
+        if (
+          !Array.isArray(rawUris) ||
+          rawUris.length === 0 ||
+          !rawUris.every((u): u is string => typeof u === 'string' && isValidRedirectUri(u))
+        ) {
           return sendJson(res, 400, { error: 'invalid_redirect_uri' });
         }
+        const redirectUris = rawUris;
         const appType = typeof rec['application_type'] === 'string' ? rec['application_type'] : 'native';
         const clientId = 'mcp_client_' + randomBytes(8).toString('hex');
         clients.set(clientId, { clientId, redirectUris, applicationType: appType });
@@ -139,6 +157,12 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
           return sendJson(res, 400, {
             error: 'invalid_request',
             error_description: 'OAuth 2.1 requires registered client, exact redirect_uri, and PKCE S256',
+          });
+        }
+        if (resource !== undefined && !isValidResourceIndicator(resource)) {
+          return sendJson(res, 400, {
+            error: 'invalid_target',
+            error_description: 'RFC 8707 resource indicator must be an absolute URI without a fragment',
           });
         }
 
@@ -190,7 +214,15 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
         if (!record || record.clientId !== clientId || record.redirectUri !== redirectUri || !verifier) {
           return sendJson(res, 400, { error: 'invalid_grant' });
         }
-        if (record.resource && requestedResource && record.resource !== requestedResource) {
+        if (requestedResource !== undefined && !isValidResourceIndicator(requestedResource)) {
+          return sendJson(res, 400, {
+            error: 'invalid_target',
+            error_description: 'RFC 8707 resource indicator must be an absolute URI without a fragment',
+          });
+        }
+        // RFC 8707 §2.1/§2.2: if the authorization grant was bound to a specific resource at /authorize,
+        // /token cannot silently drop or alter that resource binding (unbound grants may still downscope at /token).
+        if (record.resource !== undefined && record.resource !== requestedResource) {
           return sendJson(res, 400, {
             error: 'invalid_target',
             error_description: 'RFC 8707 resource indicator mismatch',
@@ -247,7 +279,7 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
       if (!m) return false;
       const tok = validTokens.get(m[1]!);
       if (!tok) return false;
-      if (expectedResource && tok.resource && tok.resource !== expectedResource) {
+      if (expectedResource !== undefined && tok.resource !== expectedResource) {
         return false;
       }
       return true;
@@ -261,10 +293,44 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
   };
 }
 
-function isValidRedirectUri(uri: string): boolean {
+/**
+ * Validates an OAuth 2.1 `redirect_uri` per OAuth 2.1 §2.3.1 / §8.4.2 and RFC 8252:
+ * - No `#fragment` component allowed
+ * - `https:` with non-empty hostname
+ * - `http:` strictly on loopback (`127.0.0.1`, `localhost`, `[::1]`)
+ * - Native custom URI schemes (`cursor://...`, `vscode://...`, `com.example.app:/callback`) excluding dangerous browser pseudo-schemes (`javascript:`, `data:`, `file:`, etc.)
+ */
+export function isValidRedirectUri(uri: string): boolean {
   try {
     const parsed = new URL(uri);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol.endsWith(':');
+    if (parsed.hash !== '') return false;
+    const proto = parsed.protocol.toLowerCase();
+    if (FORBIDDEN_REDIRECT_SCHEMES.has(proto)) return false;
+    if (proto === 'https:') {
+      return parsed.hostname.length > 0;
+    }
+    if (proto === 'http:') {
+      return LOOPBACK_REDIRECT_HOSTS.has(parsed.hostname.toLowerCase());
+    }
+    if (!/^[a-z][a-z0-9+.-]*:$/.test(proto)) {
+      return false;
+    }
+    return parsed.hostname.length > 0 || parsed.pathname.startsWith('/');
+  } catch {
+    return false;
+  }
+}
+
+function isValidResourceIndicator(resourceUri: string): boolean {
+  try {
+    const parsed = new URL(resourceUri);
+    if (parsed.hash !== '') return false;
+    const proto = parsed.protocol.toLowerCase();
+    if (FORBIDDEN_REDIRECT_SCHEMES.has(proto)) return false;
+    if (proto === 'http:' || proto === 'https:') {
+      return parsed.hostname.length > 0;
+    }
+    return /^[a-z][a-z0-9+.-]*:$/.test(proto) && (parsed.hostname.length > 0 || parsed.pathname.startsWith('/'));
   } catch {
     return false;
   }

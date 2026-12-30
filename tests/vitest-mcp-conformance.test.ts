@@ -8,11 +8,13 @@ import { promisify } from 'node:util';
 import { validateSarifLog } from 'ci-report-kit';
 import { scanHarLeaks, validateHar } from 'har-kit';
 import { describe, expect, it } from 'vitest';
+import { runCli, splitCommandLine } from '../src/cli.js';
 import {
   computePkceS256Challenge,
   conformanceReportToSarif,
   decodeMcpHttpHeaderValue,
   encodeMcpHttpHeaderValue,
+  isValidRedirectUri,
   parseLastSseJsonFrame,
   runMcpConformance,
   startMockOAuth21Server,
@@ -33,7 +35,7 @@ import '../src/vitest.js';
  *   - `_meta["io.modelcontextprotocol/clientCapabilities"]` object required
  *   - HTTP `Mcp-Method` required on all requests + `Mcp-Name` on `tools/call` + `Mcp-Param-*` for `x-mcp-header`
  *   - `ping` removed (returns -32601 / HTTP 404)
- *   - `server/discover` implemented with `resultType: "complete"`, `ttlMs`, `cacheScope`
+ *   - `server/discover` implemented with `resultType: "complete"`, `ttlMs` (integer), `cacheScope`
  *   - No `Mcp-Session-Id` accepted or emitted on `2026-07-28`
  */
 function createStrictDualEraDispatcher(isHttp: boolean) {
@@ -297,13 +299,28 @@ describe('vitest-mcp-conformance — authentic 2025-11-25 & 2026-07-28 HTTP/SSE 
     const dispatch = createStrictDualEraDispatcher(true);
 
     try {
-      // Negative OAuth resilience checks: malformed JSON must return 400 (never crash Node!)
+      // Negative OAuth resilience checks: malformed JSON & dangerous redirect_uri schemes must return 400
       const badReg = await fetch(oauth.registerEndpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{invalid-json',
       });
       expect(badReg.status).toBe(400);
+
+      expect(isValidRedirectUri('javascript:alert(1)')).toBe(false);
+      expect(isValidRedirectUri('data:text/html,hi')).toBe(false);
+      expect(isValidRedirectUri('http://evil.example.com/cb')).toBe(false);
+      expect(isValidRedirectUri('https://app.example.com/cb#frag')).toBe(false);
+      expect(isValidRedirectUri('cursor://anysphere.cursor-mcp/oauth/callback')).toBe(true);
+      expect(isValidRedirectUri('vscode://mcp.client/callback')).toBe(true);
+      expect(isValidRedirectUri('com.example.app:/oauth2redirect')).toBe(true);
+
+      const xssReg = await fetch(oauth.registerEndpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: ['javascript:alert(1)'] }),
+      });
+      expect(xssReg.status).toBe(400);
 
       const badTok = await fetch(oauth.tokenEndpoint, {
         method: 'POST',
@@ -321,7 +338,7 @@ describe('vitest-mcp-conformance — authentic 2025-11-25 & 2026-07-28 HTTP/SSE 
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          redirect_uris: ['http://127.0.0.1:54321/callback'],
+          redirect_uris: ['http://127.0.0.1:54321/callback', 'cursor://anysphere.cursor-mcp/oauth/callback'],
           application_type: 'native',
         }),
       });
@@ -338,6 +355,50 @@ describe('vitest-mcp-conformance — authentic 2025-11-25 & 2026-07-28 HTTP/SSE 
 
       const verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
       const challenge = computePkceS256Challenge(verifier);
+
+      // RFC 8707: dropping `resource` at /token when bound at /authorize MUST fail with 400 invalid_target
+      const dropCode = oauth.issueCodeWithPkce({
+        clientId: client_id,
+        redirectUri: 'http://127.0.0.1:54321/callback',
+        codeChallenge: challenge,
+        resource: oauth.issuerUrl,
+      });
+      const dropResp = await fetch(oauth.tokenEndpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: dropCode,
+          code_verifier: verifier,
+          client_id,
+          redirect_uri: 'http://127.0.0.1:54321/callback',
+        }),
+      });
+      expect(dropResp.status).toBe(400);
+
+      // RFC 8707 §2.2: downscoping an unbound grant at /token MUST succeed and bind the token audience
+      const unboundCode = oauth.issueCodeWithPkce({
+        clientId: client_id,
+        redirectUri: 'http://127.0.0.1:54321/callback',
+        codeChallenge: challenge,
+      });
+      const downscopeResp = await fetch(oauth.tokenEndpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: unboundCode,
+          code_verifier: verifier,
+          client_id,
+          redirect_uri: 'http://127.0.0.1:54321/callback',
+          resource: 'https://downscoped.example.com/mcp',
+        }),
+      });
+      expect(downscopeResp.status).toBe(200);
+      const { access_token: downscopedTok } = (await downscopeResp.json()) as { access_token: string };
+      expect(oauth.verifyBearerHeader(`Bearer ${downscopedTok}`, 'https://downscoped.example.com/mcp')).toBe(true);
+      expect(oauth.verifyBearerHeader(`Bearer ${downscopedTok}`, oauth.issuerUrl)).toBe(false);
+
       const authUrl = new URL(oauth.authorizeEndpoint);
       authUrl.searchParams.set('client_id', client_id);
       authUrl.searchParams.set('redirect_uri', 'http://127.0.0.1:54321/callback');
@@ -457,15 +518,48 @@ describe('vitest-mcp-conformance — authentic 2025-11-25 & 2026-07-28 HTTP/SSE 
     }
   });
 
-  it('handles MCP 2026-07-28 =?base64?...?= HTTP header encoding and trailing non-JSON SSE frames', () => {
+  it('handles MCP 2026-07-28 =?base64?...?= HTTP header encoding, integer ttlMs validation, and CLI empty quoted args', async () => {
     expect(encodeMcpHttpHeaderValue('us-west1')).toBe('us-west1');
     expect(encodeMcpHttpHeaderValue('Hello, 世界')).toBe('=?base64?SGVsbG8sIOS4lueVjA==?=');
     expect(encodeMcpHttpHeaderValue(' padded ')).toBe('=?base64?IHBhZGRlZCA=?=');
     expect(encodeMcpHttpHeaderValue('=?base64?literal?=')).toBe('=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?=');
     expect(decodeMcpHttpHeaderValue('=?base64?SGVsbG8sIOS4lueVjA==?=')).toBe('Hello, 世界');
 
+    expect(splitCommandLine('node server.js "" \'\' "arg with spaces"')).toEqual([
+      'node',
+      'server.js',
+      '',
+      '',
+      'arg with spaces',
+    ]);
+    expect(await runCli(['--unknown-flag'])).toBe(1);
+    expect(await runCli(['--url=http://127.0.0.1:1/mcp', '--format=bogus'])).toBe(1);
+
     const sse = parseLastSseJsonFrame('event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\ndata: [DONE]\n\n');
     expect(sse).toEqual({ jsonrpc: '2.0', id: 1, result: {} });
+
+    // Fractional ttlMs (e.g. 1.5) violates official MCP 2026-07-28 schema.json ("type": "integer")
+    const floatTtlTarget = {
+      kind: 'handler' as const,
+      name: 'float-ttl-mcp',
+      handle: (msg: JsonRpcRequest | JsonRpcNotification): JsonRpcResponse | null => {
+        if (!('id' in msg)) return null;
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            resultType: 'complete',
+            supportedVersions: ['2026-07-28'],
+            capabilities: {},
+            ttlMs: 1.5,
+            cacheScope: 'public',
+          },
+        };
+      },
+    };
+    const floatReport = await runMcpConformance(floatTtlTarget, { revisions: ['2026-07-28'] });
+    expect(floatReport.passed).toBe(false);
+    expect(floatReport.revisions[0]?.checks[0]?.message).toContain('integer ttlMs >= 0');
   });
 
   it('catches JSON-RPC id correlation mismatches, notification violations, and supports native Vitest toPassMcpConformance typing', async () => {
@@ -519,7 +613,7 @@ describe('vitest-mcp-conformance — authentic 2025-11-25 & 2026-07-28 HTTP/SSE 
     });
   });
 
-  it('runs Stdio conformance without stderr backpressure deadlock (>300 KB stderr) and executes CLI via symlinked bin', async () => {
+  it('ignores server-sent Stdio JSON-RPC notifications before replies, fails fast on early exit, drains >300 KB stderr, and runs CLI via symlink', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'vmc-stdio-'));
     try {
       const serverScript = join(dir, 'stdio-mcp-server.mjs');
@@ -533,6 +627,12 @@ const rl = createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (!('id' in msg)) return;
+  // Emit an unsolicited server-initiated JSON-RPC notification BEFORE every response!
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'notifications/message',
+    params: { level: 'info', data: 'progress for ' + msg.method }
+  }) + '\\n');
   // Emit another 64 KB to stderr per request
   process.stderr.write('R'.repeat(64 * 1024) + '\\n');
   if (msg.method === 'initialize') {
@@ -586,17 +686,27 @@ rl.on('line', (line) => {
       );
       expect(stdioReport.passed).toBe(true);
 
-      // Test symlinked bin CLI with quoted --stdio path
+      // Early-exiting Stdio server must fail all subsequent checks quickly (< 1000ms, never waiting 5000ms timeouts per check)
+      const crashScript = join(dir, 'crash-stdio.mjs');
+      await writeFile(crashScript, 'process.stderr.write("fatal boot failure\\n"); process.exit(2);\n', 'utf8');
+      const t0 = performance.now();
+      const crashReport = await runMcpConformance(
+        { kind: 'stdio', command: process.execPath, args: [crashScript], timeoutMs: 4000 },
+        { revisions: ['2025-11-25'] },
+      );
+      const crashElapsed = performance.now() - t0;
+      expect(crashReport.passed).toBe(false);
+      expect(crashElapsed).toBeLessThan(1500);
+      expect(crashReport.revisions[0]?.checks[0]?.message).toContain('exited early');
+
+      // Test symlinked bin CLI with quoted --stdio path and --flag=value syntax
       const symlinkBin = join(dir, 'vitest-mcp-conformance-bin');
       await symlink(resolve('dist/cli.js'), symlinkBin);
       const { stdout } = await execFileAsync(process.execPath, [
         symlinkBin,
-        '--stdio',
-        `"${process.execPath}" "${serverScript}"`,
-        '--revisions',
-        '2025-11-25',
-        '--format',
-        'json',
+        `--stdio="${process.execPath}" "${serverScript}"`,
+        '--revisions=2025-11-25',
+        '--format=json',
       ]);
       const parsedCli = JSON.parse(stdout) as { passed: boolean };
       expect(parsedCli.passed).toBe(true);

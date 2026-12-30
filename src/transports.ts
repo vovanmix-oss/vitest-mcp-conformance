@@ -393,6 +393,14 @@ export async function createTransportSession(
 
   let spawnError: Error | undefined;
   let exited = false;
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+
+  const formatEarlyExitError = (context: string): Error => {
+    const stderrHint = stderrTail.trim() ? ` (stderr: ${stderrTail.trim().slice(-300)})` : '';
+    const reason = exitSignal ? `signal ${exitSignal}` : `code ${String(exitCode ?? child.exitCode)}`;
+    return new Error(`Stdio MCP process exited early (${reason}) ${context}${stderrHint}`);
+  };
 
   const pending = new Map<
     string | number,
@@ -413,43 +421,54 @@ export async function createTransportSession(
     const trimmed = line.trim();
     if (!trimmed.startsWith('{')) return;
     try {
-      const msg = JSON.parse(trimmed) as JsonRpcResponse;
-      if (msg.id !== undefined && msg.id !== null && pending.has(msg.id)) {
-        const entry = pending.get(msg.id)!;
+      const msg = JSON.parse(trimmed) as Record<string, unknown>;
+      if (!Object.hasOwn(msg, 'id')) {
+        // Server-initiated JSON-RPC notification (e.g. notifications/message, notifications/progress) — do not resolve in-flight request
+        return;
+      }
+      const rpcResp = msg as unknown as JsonRpcResponse;
+      if (rpcResp.id !== undefined && rpcResp.id !== null && pending.has(rpcResp.id)) {
+        const entry = pending.get(rpcResp.id)!;
         clearTimeout(entry.timer);
-        pending.delete(msg.id);
-        entry.resolve(msg);
+        pending.delete(rpcResp.id);
+        entry.resolve(rpcResp);
       } else if (pending.size === 1) {
-        // Still deliver mismatched-id response to the sole pending request so id-correlation checks catch it immediately
+        // Deliver explicit mismatched/null-id response to the sole pending request so id-correlation checks catch it immediately
         const [firstId, entry] = pending.entries().next().value!;
         clearTimeout(entry.timer);
         pending.delete(firstId);
-        entry.resolve(msg);
+        entry.resolve(rpcResp);
       }
     } catch {
       // ignore non-JSON log lines on stdout
     }
   });
 
-  child.on('exit', (code) => {
+  child.on('exit', (code, signal) => {
     exited = true;
-    const stderrHint = stderrTail.trim() ? ` (stderr: ${stderrTail.trim().slice(-300)})` : '';
+    exitCode = code;
+    exitSignal = signal;
     for (const [id, entry] of pending.entries()) {
       clearTimeout(entry.timer);
-      entry.reject(
-        new Error(`Stdio MCP process exited early (code ${String(code)}) while awaiting id=${String(id)}${stderrHint}`),
-      );
+      entry.reject(formatEarlyExitError(`while awaiting id=${String(id)}`));
     }
     pending.clear();
   });
+
+  const assertStdioAlive = (method: string): void => {
+    if (spawnError) {
+      throw new Error(`Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`);
+    }
+    if (exited || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) {
+      throw formatEarlyExitError(`before "${method}" could be sent`);
+    }
+  };
 
   const sendRequestDetailed = async (
     method: string,
     params?: Record<string, unknown>,
   ): Promise<DetailedRequestOutcome> => {
-    if (spawnError) {
-      throw new Error(`Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`);
-    }
+    assertStdioAlive(method);
     const id = reqSeq++;
     const builtParams = buildRequestParams(params);
     const req: JsonRpcRequest = {
@@ -467,7 +486,13 @@ export async function createTransportSession(
         reject(new Error(`Stdio MCP request "${method}" timed out after ${timeoutMs}ms${stderrHint}`));
       }, timeoutMs);
       pending.set(id, { resolve, reject, timer });
-      child.stdin.write(JSON.stringify(req) + '\n');
+      child.stdin.write(JSON.stringify(req) + '\n', (writeErr) => {
+        if (writeErr && pending.has(id)) {
+          clearTimeout(timer);
+          pending.delete(id);
+          reject(formatEarlyExitError(`while writing "${method}"`));
+        }
+      });
     });
     transcript.push({ revision, direction: 'server->client', payload: resp });
     return { requestId: id, response: resp };
@@ -483,9 +508,7 @@ export async function createTransportSession(
       return response;
     },
     async sendNotification(method, params) {
-      if (spawnError) {
-        throw new Error(`Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`);
-      }
+      assertStdioAlive(method);
       const builtParams = revision === '2026-07-28' ? buildRequestParams(params) : params;
       const note: JsonRpcNotification = {
         jsonrpc: '2.0',
@@ -493,7 +516,12 @@ export async function createTransportSession(
         ...(builtParams !== undefined ? { params: builtParams } : {}),
       };
       transcript.push({ revision, direction: 'client->server', payload: note });
-      child.stdin.write(JSON.stringify(note) + '\n');
+      await new Promise<void>((resolve, reject) => {
+        child.stdin.write(JSON.stringify(note) + '\n', (writeErr) => {
+          if (writeErr) reject(formatEarlyExitError(`while writing notification "${method}"`));
+          else resolve();
+        });
+      });
       return { body: null };
     },
     setSessionId(id) {

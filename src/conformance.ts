@@ -130,8 +130,8 @@ function assertModernResultEnvelope(
     );
   }
   if (requireCacheable && rt === 'complete') {
-    if (typeof res['ttlMs'] !== 'number' || !Number.isFinite(res['ttlMs']) || res['ttlMs'] < 0) {
-      throw new Error(`${label} on MCP 2026-07-28 CacheableResult must include finite ttlMs >= 0`);
+    if (typeof res['ttlMs'] !== 'number' || !Number.isSafeInteger(res['ttlMs']) || res['ttlMs'] < 0) {
+      throw new Error(`${label} on MCP 2026-07-28 CacheableResult must include integer ttlMs >= 0`);
     }
     if (res['cacheScope'] !== 'public' && res['cacheScope'] !== 'private') {
       throw new Error(

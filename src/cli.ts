@@ -10,20 +10,23 @@ import type { McpProtocolRevision, McpTransportTarget } from './types.js';
 const HELP = `vitest-mcp-conformance — Dual-revision (2025-11-25 & 2026-07-28) MCP protocol conformance runner
 
 Usage:
-  vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit] [--har trace.har] [-o report.out]
+  vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header <Bearer ...>] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit] [--har trace.har] [-o report.out]
   vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit] [-o report.out]
 `;
 
 const VALID_REVISIONS = new Set<string>(['2025-11-25', '2026-07-28']);
 const VALID_FORMATS = new Set<string>(['text', 'json', 'sarif', 'junit']);
+const VALUE_FLAGS = new Set(['--url', '--stdio', '--auth-header', '--revisions', '--har', '--format', '-o', '--output']);
 
 export function splitCommandLine(cmdLine: string): string[] {
   const args: string[] = [];
   let current = '';
+  let inToken = false;
   let quote: '"' | "'" | null = null;
   for (let i = 0; i < cmdLine.length; i++) {
     const ch = cmdLine[i]!;
     if (quote) {
+      inToken = true;
       if (ch === '\\' && quote === '"' && i + 1 < cmdLine.length) {
         current += cmdLine[++i]!;
       } else if (ch === quote) {
@@ -33,48 +36,77 @@ export function splitCommandLine(cmdLine: string): string[] {
       }
     } else if (ch === '"' || ch === "'") {
       quote = ch;
+      inToken = true;
     } else if (/\s/.test(ch)) {
-      if (current.length > 0) {
+      if (inToken) {
         args.push(current);
         current = '';
+        inToken = false;
       }
     } else {
       current += ch;
+      inToken = true;
     }
   }
   if (quote) {
     throw new Error(`Unterminated quote in --stdio command: ${cmdLine}`);
   }
-  if (current.length > 0) args.push(current);
+  if (inToken) args.push(current);
   return args;
 }
 
-export async function runCli(argv: string[]): Promise<number> {
+function normalizeArgv(argv: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const tok of argv) {
+    if (tok.startsWith('-') && tok !== '--' && tok.includes('=')) {
+      const eq = tok.indexOf('=');
+      out.push(tok.slice(0, eq), tok.slice(eq + 1));
+    } else {
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+export async function runCli(rawArgv: string[]): Promise<number> {
+  const argv = normalizeArgv(rawArgv);
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(HELP);
     return 0;
   }
 
-  const getFlag = (name: string): string | undefined => {
-    const idx = argv.indexOf(name);
-    if (idx === -1) return undefined;
-    const val = argv[idx + 1];
-    if (val === undefined || val.startsWith('-')) {
-      throw new Error(`Flag ${name} requires a value`);
-    }
-    return val;
-  };
-
   try {
-    const url = getFlag('--url');
-    const stdioCmd = getFlag('--stdio');
+    const flags = new Map<string, string>();
+    for (let i = 0; i < argv.length; i++) {
+      const tok = argv[i]!;
+      if (VALUE_FLAGS.has(tok)) {
+        if (i + 1 >= argv.length) {
+          throw new Error(`Flag ${tok} requires a value`);
+        }
+        const val = argv[++i]!;
+        if (val.length === 0 || val.startsWith('-')) {
+          throw new Error(`Flag ${tok} requires a non-empty value (received "${val}")`);
+        }
+        flags.set(tok, val);
+      } else if (tok.startsWith('-')) {
+        throw new Error(`Unknown flag "${tok}"`);
+      } else {
+        throw new Error(`Unexpected positional argument "${tok}"`);
+      }
+    }
+
+    const url = flags.get('--url');
+    const stdioCmd = flags.get('--stdio');
     if (!url && !stdioCmd) {
       throw new Error('Specify either --url <http-endpoint> or --stdio "<command>"');
+    }
+    if (url && stdioCmd) {
+      throw new Error('Specify either --url or --stdio, not both');
     }
 
     let target: McpTransportTarget;
     if (url) {
-      const auth = getFlag('--auth-header');
+      const auth = flags.get('--auth-header');
       target = {
         kind: 'http',
         url,
@@ -82,7 +114,7 @@ export async function runCli(argv: string[]): Promise<number> {
       };
     } else {
       const parts = splitCommandLine(stdioCmd!.trim());
-      if (parts.length === 0) {
+      if (parts.length === 0 || parts[0]!.length === 0) {
         throw new Error('--stdio command must not be empty');
       }
       target = {
@@ -92,7 +124,7 @@ export async function runCli(argv: string[]): Promise<number> {
       };
     }
 
-    const revRaw = getFlag('--revisions');
+    const revRaw = flags.get('--revisions');
     let revisions: McpProtocolRevision[] | undefined;
     if (revRaw !== undefined) {
       const parsedRevs = revRaw
@@ -110,12 +142,12 @@ export async function runCli(argv: string[]): Promise<number> {
       revisions = parsedRevs as McpProtocolRevision[];
     }
 
-    const harOut = getFlag('--har');
-    const format = getFlag('--format') ?? 'text';
+    const harOut = flags.get('--har');
+    const format = flags.get('--format') ?? 'text';
     if (!VALID_FORMATS.has(format)) {
       throw new Error(`Invalid --format "${format}"; expected text, json, sarif, or junit`);
     }
-    const outPath = getFlag('-o') ?? getFlag('--output');
+    const outPath = flags.get('-o') ?? flags.get('--output');
 
     const report = await runMcpConformance(target, {
       revisions,
