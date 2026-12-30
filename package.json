@@ -1,0 +1,65 @@
+{
+  "name": "vitest-mcp-conformance",
+  "version": "0.1.0",
+  "description": "Dual-revision (2025-11-25 stateful & 2026-07-28 stateless) Model Context Protocol wire-conformance runner, OAuth 2.1 DCR/PKCE mock server, sanitized HAR recorder, and Vitest matcher plugin.",
+  "license": "MIT",
+  "author": "vovanmix",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "vitest-mcp-conformance": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vovanmix-oss/vitest-mcp-conformance.git"
+  },
+  "homepage": "https://github.com/vovanmix-oss/vitest-mcp-conformance#readme",
+  "bugs": {
+    "url": "https://github.com/vovanmix-oss/vitest-mcp-conformance/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "conformance",
+    "vitest",
+    "oauth-2.1",
+    "pkce",
+    "streamable-http",
+    "har",
+    "sarif",
+    "testing"
+  ],
+  "dependencies": {
+    "ci-report-kit": "github:vovanmix-oss/ci-report-kit#v0.1.0",
+    "har-kit": "github:vovanmix-oss/har-kit#v0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

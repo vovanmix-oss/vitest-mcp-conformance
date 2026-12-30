@@ -1,0 +1,55 @@
+name: 'MCP Protocol Conformance Runner (2025-11-25 & 2026-07-28)'
+description: 'Dual-revision Model Context Protocol wire-conformance CI test runner with sanitized HAR 1.2 and SARIF 2.1.0 output.'
+author: 'vovanmix-oss'
+branding:
+  icon: 'activity'
+  color: 'orange'
+inputs:
+  url:
+    description: 'Streamable HTTP MCP server URL to test'
+    required: false
+    default: ''
+  stdio:
+    description: 'Stdio MCP server command to spawn and test'
+    required: false
+    default: ''
+  revisions:
+    description: 'Comma-separated MCP revisions to verify'
+    required: false
+    default: '2025-11-25,2026-07-28'
+  format:
+    description: 'Output format: text, json, sarif, or junit'
+    required: false
+    default: 'text'
+  har:
+    description: 'Optional output path for sanitized HAR 1.2 wire trace'
+    required: false
+    default: ''
+  output:
+    description: 'Optional output path for conformance report'
+    required: false
+    default: ''
+runs:
+  using: 'composite'
+  steps:
+    - name: Run vitest-mcp-conformance
+      shell: bash
+      env:
+        VMC_URL: ${{ inputs.url }}
+        VMC_STDIO: ${{ inputs.stdio }}
+        VMC_REVS: ${{ inputs.revisions }}
+        VMC_FMT: ${{ inputs.format }}
+        VMC_HAR: ${{ inputs.har }}
+        VMC_OUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
+          npm --prefix "${{ github.action_path }}" run build --silent
+        fi
+        ARGS=("--revisions" "$VMC_REVS" "--format" "$VMC_FMT")
+        [ -n "$VMC_URL" ] && ARGS+=("--url" "$VMC_URL")
+        [ -n "$VMC_STDIO" ] && ARGS+=("--stdio" "$VMC_STDIO")
+        [ -n "$VMC_HAR" ] && ARGS+=("--har" "$VMC_HAR")
+        [ -n "$VMC_OUT" ] && ARGS+=("-o" "$VMC_OUT")
+        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"
