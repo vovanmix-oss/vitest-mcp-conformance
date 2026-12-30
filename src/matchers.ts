@@ -6,8 +6,14 @@ export interface MatcherResult {
   message: () => string;
 }
 
+export interface McpConformanceCustomMatchers<R = unknown> {
+  toPassMcpConformance(options?: ConformanceOptions): Promise<R>;
+}
+
 /**
  * Custom async matcher map compatible with Vitest and Jest `expect.extend(mcpConformanceMatchers)`.
+ * For automatic registration and TypeScript `expect(...)` type augmentation in Vitest,
+ * import `'vitest-mcp-conformance/vitest'`.
  */
 export const mcpConformanceMatchers = {
   async toPassMcpConformance(

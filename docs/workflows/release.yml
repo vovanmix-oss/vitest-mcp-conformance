@@ -18,6 +18,12 @@ jobs:
         with:
           node-version: 22
           registry-url: 'https://registry.npmjs.org'
+      - name: Verify runtime dependencies use published npm semver ranges
+        run: |
+          if grep -q '"github:' package.json; then
+            echo "::error file=package.json::Replace github: dependency specifiers with published npm semver versions before npm publish."
+            exit 1
+          fi
       - run: npm install
       - run: npm run typecheck
       - run: npm run build
