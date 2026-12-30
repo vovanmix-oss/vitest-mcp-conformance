@@ -97,6 +97,36 @@ function buildModernRequestHeaders(
   return out;
 }
 
+function isServerInitiatedMessage(obj: Record<string, unknown>): boolean {
+  return typeof obj['method'] === 'string' && !Object.hasOwn(obj, 'result') && !Object.hasOwn(obj, 'error');
+}
+
+function parseSseEventBlock(evt: string): Record<string, unknown> | null {
+  let eventType = 'message';
+  const dataLines: string[] = [];
+  for (const line of evt.split(/\r?\n/)) {
+    if (line.startsWith(':')) continue;
+    if (line.startsWith('event:')) {
+      eventType = line.slice(6).trim();
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  if (dataLines.length > 0 && (eventType === 'message' || eventType === '')) {
+    const joined = dataLines.join('\n').trim();
+    if (!joined || joined === '[DONE]') return null;
+    try {
+      const candidate: unknown = JSON.parse(joined);
+      if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        return candidate as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore non-JSON keepalive or sentinel SSE frames
+    }
+  }
+  return null;
+}
+
 export async function createTransportSession(
   target: McpTransportTarget,
   revision: McpProtocolRevision,
@@ -118,7 +148,7 @@ export async function createTransportSession(
           'io.modelcontextprotocol/protocolVersion': '2026-07-28',
           'io.modelcontextprotocol/clientInfo': {
             name: 'vitest-mcp-conformance',
-            version: '0.1.0',
+            version: '0.1.1',
           },
           'io.modelcontextprotocol/clientCapabilities': {},
           ...existingMeta,
@@ -197,6 +227,142 @@ export async function createTransportSession(
     };
   }
 
+  if (target.kind === 'in-memory') {
+    const timeoutMs = target.timeoutMs ?? 5000;
+    const transport = typeof target.transport === 'function' ? await target.transport() : target.transport;
+    const pending = new Map<
+      string | number,
+      { resolve: (val: JsonRpcResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+    >();
+    let notificationReply: unknown = null;
+
+    transport.onmessage = (rawMsg: unknown) => {
+      if (rawMsg === null || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) return;
+      const msg = rawMsg as Record<string, unknown>;
+      if (isServerInitiatedMessage(msg)) {
+        return;
+      }
+      if (!Object.hasOwn(msg, 'id')) {
+        return;
+      }
+      if (pending.size === 0) {
+        notificationReply = msg;
+        return;
+      }
+      const rpcResp = msg as unknown as JsonRpcResponse;
+      if (rpcResp.id !== undefined && rpcResp.id !== null && pending.has(rpcResp.id)) {
+        const entry = pending.get(rpcResp.id)!;
+        clearTimeout(entry.timer);
+        pending.delete(rpcResp.id);
+        entry.resolve(rpcResp);
+      } else if (pending.size === 1) {
+        const [firstId, entry] = pending.entries().next().value!;
+        clearTimeout(entry.timer);
+        pending.delete(firstId);
+        entry.resolve(rpcResp);
+      }
+    };
+
+    transport.onerror = (err: Error) => {
+      for (const [, entry] of pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.reject(err);
+      }
+      pending.clear();
+    };
+
+    if (typeof transport.start === 'function') {
+      try {
+        await transport.start();
+      } catch (err) {
+        if (!/already started/i.test(String(err))) {
+          throw err;
+        }
+      }
+    }
+
+    const sendRequestDetailed = async (
+      method: string,
+      params?: Record<string, unknown>,
+    ): Promise<DetailedRequestOutcome> => {
+      const id = reqSeq++;
+      const builtParams = buildRequestParams(params);
+      const req: JsonRpcRequest = {
+        jsonrpc: '2.0',
+        id,
+        method,
+        ...(builtParams !== undefined ? { params: builtParams } : {}),
+      };
+      transcript.push({ revision, direction: 'client->server', payload: req });
+
+      const resp = await new Promise<JsonRpcResponse>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`In-memory MCP request "${method}" timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        pending.set(id, { resolve, reject, timer });
+        Promise.resolve(transport.send(req)).catch((sendErr: unknown) => {
+          if (pending.has(id)) {
+            clearTimeout(timer);
+            pending.delete(id);
+            reject(sendErr instanceof Error ? sendErr : new Error(String(sendErr)));
+          }
+        });
+      });
+
+      transcript.push({ revision, direction: 'server->client', payload: resp });
+      return { requestId: id, response: resp };
+    };
+
+    return {
+      sendRequestDetailed,
+      async sendRequest(method, params) {
+        const { response } = await sendRequestDetailed(method, params);
+        if (!response) {
+          throw new Error(`In-memory transport returned null response for "${method}"`);
+        }
+        return response;
+      },
+      async sendNotification(method, params) {
+        notificationReply = null;
+        const builtParams = revision === '2026-07-28' ? buildRequestParams(params) : params;
+        const note: JsonRpcNotification = {
+          jsonrpc: '2.0',
+          method,
+          ...(builtParams !== undefined ? { params: builtParams } : {}),
+        };
+        transcript.push({ revision, direction: 'client->server', payload: note });
+        await transport.send(note);
+        // Yield one microtask turn so synchronous/microtask violations on notification replies are observed
+        await Promise.resolve();
+        if (notificationReply !== null) {
+          transcript.push({ revision, direction: 'server->client', payload: notificationReply });
+        }
+        return { body: notificationReply };
+      },
+      setSessionId(id) {
+        if (revision === '2025-11-25') sessionId = id;
+      },
+      getSessionId() {
+        return revision === '2025-11-25' ? sessionId : undefined;
+      },
+      getHar() {
+        return undefined;
+      },
+      async close() {
+        for (const [, entry] of pending.entries()) {
+          clearTimeout(entry.timer);
+        }
+        pending.clear();
+        transport.onmessage = undefined;
+        transport.onerror = undefined;
+        if (typeof transport.close === 'function') {
+          await transport.close();
+        }
+      },
+    };
+  }
+
   if (target.kind === 'http') {
     const harEntries: HarEntry[] = [];
     const timeoutMs = target.timeoutMs ?? 5000;
@@ -226,7 +392,88 @@ export async function createTransportSession(
         body: bodyText,
         signal: AbortSignal.timeout(timeoutMs),
       });
-      const rawText = await resp.text();
+
+      const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
+      const expectedRequestId = isRequest && 'id' in payload ? payload.id : undefined;
+      let rawText = '';
+      let parsedBody: unknown = null;
+
+      if (ct.includes('text/event-stream') && resp.body) {
+        // Stream SSE events incrementally and cancel the response stream as soon as the JSON-RPC
+        // response arrives so keep-alive SSE streams never hang until AbortSignal.timeout, and
+        // trailing server-sent notifications never overwrite the response frame.
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
+        let matchedResponse: Record<string, unknown> | null = null;
+        let fallbackResponse: Record<string, unknown> | null = null;
+
+        const processBufferedEvents = (flushTail: boolean): boolean => {
+          const normalized = sseBuffer.replace(/\r\n/g, '\n');
+          const blocks = normalized.split('\n\n');
+          sseBuffer = flushTail ? '' : (blocks.pop() ?? '');
+          for (const block of blocks) {
+            if (!block.trim()) continue;
+            const obj = parseSseEventBlock(block);
+            if (!obj || isServerInitiatedMessage(obj)) continue;
+            if (Object.hasOwn(obj, 'id')) {
+              if (expectedRequestId !== undefined && obj['id'] === expectedRequestId) {
+                matchedResponse = obj;
+                return true;
+              }
+              fallbackResponse = obj;
+              if (expectedRequestId !== undefined) {
+                matchedResponse = obj;
+                return true;
+              }
+            } else if (Object.hasOwn(obj, 'result') || Object.hasOwn(obj, 'error')) {
+              fallbackResponse = obj;
+            }
+          }
+          return false;
+        };
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (value) {
+              const chunkStr = decoder.decode(value, { stream: !done });
+              rawText += chunkStr;
+              sseBuffer += chunkStr;
+              if (processBufferedEvents(false)) {
+                await reader.cancel().catch(() => {});
+                break;
+              }
+            }
+            if (done) {
+              const tail = decoder.decode();
+              if (tail) {
+                rawText += tail;
+                sseBuffer += tail;
+              }
+              processBufferedEvents(true);
+              break;
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        parsedBody = matchedResponse ?? fallbackResponse;
+      } else {
+        rawText = await resp.text();
+        if (rawText.trim().length > 0) {
+          if (ct.includes('text/event-stream')) {
+            parsedBody = parseLastSseJsonFrame(rawText, expectedRequestId);
+          } else {
+            try {
+              parsedBody = JSON.parse(rawText);
+            } catch {
+              parsedBody = null;
+            }
+          }
+        }
+      }
+
       const elapsed = Number((performance.now() - t0).toFixed(2));
 
       // Only 2025-11-25 stateful sessions use Mcp-Session-Id; 2026-07-28 removed protocol sessions (SEP-2567)
@@ -270,20 +517,6 @@ export async function createTransportSession(
           cache: {},
           timings: { send: 0.1, wait: Math.max(0, Number((elapsed - 0.2).toFixed(2))), receive: 0.1 },
         });
-      }
-
-      const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
-      let parsedBody: unknown = null;
-      if (rawText.trim().length > 0) {
-        if (ct.includes('text/event-stream')) {
-          parsedBody = parseLastSseJsonFrame(rawText);
-        } else {
-          try {
-            parsedBody = JSON.parse(rawText);
-          } catch {
-            parsedBody = null;
-          }
-        }
       }
 
       return { status: resp.status, headers: resp.headers, parsedBody };
@@ -357,7 +590,7 @@ export async function createTransportSession(
         const rawHar: Har = {
           log: {
             version: '1.2',
-            creator: { name: 'vitest-mcp-conformance', version: '0.1.0' },
+            creator: { name: 'vitest-mcp-conformance', version: '0.1.1' },
             entries: harEntries,
           },
         };
@@ -368,7 +601,23 @@ export async function createTransportSession(
         }
         return sanitized;
       },
-      async close() {},
+      async close() {
+        if (revision === '2025-11-25' && sessionId && target.terminateSessionOnClose !== false) {
+          try {
+            await fetch(target.url, {
+              method: 'DELETE',
+              headers: {
+                'mcp-protocol-version': revision,
+                'mcp-session-id': sessionId,
+                ...(target.headers ?? {}),
+              },
+              signal: AbortSignal.timeout(Math.min(timeoutMs, 2000)),
+            });
+          } catch {
+            // Best-effort MCP 2025-11-25 session teardown; ignore if server does not implement DELETE or already closed
+          }
+        }
+      },
     };
   }
 
@@ -422,8 +671,8 @@ export async function createTransportSession(
     if (!trimmed.startsWith('{')) return;
     try {
       const msg = JSON.parse(trimmed) as Record<string, unknown>;
-      if (!Object.hasOwn(msg, 'id')) {
-        // Server-initiated JSON-RPC notification (e.g. notifications/message, notifications/progress) — do not resolve in-flight request
+      if (isServerInitiatedMessage(msg) || !Object.hasOwn(msg, 'id')) {
+        // Server-initiated JSON-RPC notification or request — do not resolve in-flight client request
         return;
       }
       const rpcResp = msg as unknown as JsonRpcResponse;
@@ -558,32 +807,27 @@ export async function createTransportSession(
   };
 }
 
-export function parseLastSseJsonFrame(rawSse: string): unknown {
+/**
+ * Parses an SSE payload string and extracts the JSON-RPC response frame, ignoring
+ * server-initiated notifications or requests so trailing notifications never overwrite a response.
+ */
+export function parseLastSseJsonFrame(rawSse: string, expectedRequestId?: string | number): unknown {
   const events = rawSse.split(/\r?\n\r?\n/);
-  let lastParsed: unknown = null;
+  let matchedById: Record<string, unknown> | null = null;
+  let lastResponseWithId: Record<string, unknown> | null = null;
+  let lastAnyObject: Record<string, unknown> | null = null;
+
   for (const evt of events) {
-    let eventType = 'message';
-    const dataLines: string[] = [];
-    for (const line of evt.split(/\r?\n/)) {
-      if (line.startsWith(':')) continue;
-      if (line.startsWith('event:')) {
-        eventType = line.slice(6).trim();
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-    if (dataLines.length > 0 && (eventType === 'message' || eventType === '')) {
-      const joined = dataLines.join('\n').trim();
-      if (!joined || joined === '[DONE]') continue;
-      try {
-        const candidate: unknown = JSON.parse(joined);
-        if (candidate !== null && typeof candidate === 'object') {
-          lastParsed = candidate;
-        }
-      } catch {
-        // Ignore non-JSON keepalive or sentinel SSE frames
+    const obj = parseSseEventBlock(evt);
+    if (!obj) continue;
+    lastAnyObject = obj;
+    if (isServerInitiatedMessage(obj)) continue;
+    if (Object.hasOwn(obj, 'id')) {
+      lastResponseWithId = obj;
+      if (expectedRequestId !== undefined && obj['id'] === expectedRequestId) {
+        matchedById = obj;
       }
     }
   }
-  return lastParsed;
+  return matchedById ?? lastResponseWithId ?? lastAnyObject;
 }

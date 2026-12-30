@@ -142,14 +142,14 @@ function assertModernResultEnvelope(
 }
 
 /**
- * Executes the dual-revision (`2025-11-25` stateful + `2026-07-28` stateless)
- * Model Context Protocol wire-conformance suite against an in-memory, HTTP, or Stdio server.
+ * Executes the Model Context Protocol wire-conformance suite (`2025-11-25` stateful by default,
+ * with opt-in `2026-07-28` stateless verification) against a handler, In-Memory transport, HTTP/SSE, or Stdio server.
  */
 export async function runMcpConformance(
   target: McpTransportTarget,
   options: ConformanceOptions = {},
 ): Promise<ConformanceSuiteReport> {
-  const revisions: McpProtocolRevision[] = options.revisions ?? ['2025-11-25', '2026-07-28'];
+  const revisions: McpProtocolRevision[] = options.revisions ?? ['2025-11-25'];
   const expectedFailures = new Set(options.expectedFailures ?? []);
   const maxLatency = options.maxCheckLatencyMs ?? 5000;
   const recordHar = options.recordHar ?? target.kind === 'http';
@@ -196,7 +196,7 @@ export async function runMcpConformance(
           const { requestId, response: initResp } = await session.sendRequestDetailed('initialize', {
             protocolVersion: '2025-11-25',
             capabilities: {},
-            clientInfo: { name: 'vitest-mcp-conformance', version: '0.1.0' },
+            clientInfo: { name: 'vitest-mcp-conformance', version: '0.1.1' },
           });
           assertValidJsonRpcEnvelope(initResp, requestId);
           if (initResp.error) {
@@ -472,7 +472,9 @@ export async function runMcpConformance(
       ? target.url
       : target.kind === 'stdio'
         ? `${target.command} ${(target.args ?? []).join(' ')}`.trim()
-        : (target.name ?? 'in-memory-mcp-handler');
+        : target.kind === 'in-memory'
+          ? (target.name ?? 'in-memory-mcp-transport')
+          : (target.name ?? 'in-memory-mcp-handler');
 
   const mergedHar = collectedHars.length > 0 ? mergeHarList(collectedHars) : undefined;
 
@@ -488,7 +490,7 @@ export async function runMcpConformance(
 export function conformanceReportToSarif(report: ConformanceSuiteReport): SarifLog {
   const builder = new SarifBuilder({
     toolName: 'vitest-mcp-conformance',
-    toolVersion: '0.1.0',
+    toolVersion: '0.1.1',
     informationUri: 'https://github.com/vovanmix-oss/vitest-mcp-conformance',
   });
 
