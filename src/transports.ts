@@ -10,13 +10,91 @@ import type {
   TranscriptStep,
 } from './types.js';
 
+export interface DetailedRequestOutcome {
+  requestId: string | number;
+  response: JsonRpcResponse | null;
+  httpStatus?: number;
+  httpHeaders?: Record<string, string>;
+}
+
 export interface TransportSession {
   sendRequest(method: string, params?: Record<string, unknown>): Promise<JsonRpcResponse>;
+  sendRequestDetailed(
+    method: string,
+    params?: Record<string, unknown>,
+    extraHeaders?: Record<string, string>,
+  ): Promise<DetailedRequestOutcome>;
   sendNotification(method: string, params?: Record<string, unknown>): Promise<{ httpStatus?: number; body: unknown }>;
   setSessionId(id: string | undefined): void;
   getSessionId(): string | undefined;
   getHar(): Har | undefined;
   close(): Promise<void>;
+}
+
+/**
+ * Encodes an MCP 2026-07-28 HTTP header value (`Mcp-Name`, `Mcp-Param-*`) per
+ * Streamable HTTP "Value Encoding" rules (`=?base64?<utf8-b64>?=` sentinel when
+ * non-ASCII, control chars, leading/trailing whitespace, or sentinel prefix/suffix).
+ */
+export function encodeMcpHttpHeaderValue(value: string): string {
+  const hasLeadingOrTrailingSpace = value !== value.trim() || /^[\t ]|[\t ]$/.test(value);
+  const matchesSentinel = value.startsWith('=?base64?') && value.endsWith('?=');
+  let isSafePlainAscii = !hasLeadingOrTrailingSpace && !matchesSentinel;
+
+  if (isSafePlainAscii) {
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      const validChar = code === 0x09 || (code >= 0x20 && code <= 0x7e);
+      if (!validChar) {
+        isSafePlainAscii = false;
+        break;
+      }
+    }
+  }
+
+  if (isSafePlainAscii) {
+    return value;
+  }
+  const b64 = Buffer.from(value, 'utf8').toString('base64');
+  return `=?base64?${b64}?=`;
+}
+
+/**
+ * Decodes an MCP 2026-07-28 `=?base64?...?=` HTTP header value back to UTF-8 string.
+ */
+export function decodeMcpHttpHeaderValue(headerVal: string): string {
+  if (headerVal.startsWith('=?base64?') && headerVal.endsWith('?=')) {
+    const inner = headerVal.slice('=?base64?'.length, -2);
+    return Buffer.from(inner, 'base64').toString('utf8');
+  }
+  return headerVal;
+}
+
+function buildModernRequestHeaders(
+  method: string,
+  params: Record<string, unknown> | undefined,
+  extraHeaders?: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {
+    'mcp-method': method,
+  };
+  if (method === 'tools/call' || method === 'prompts/get') {
+    const name = params?.['name'];
+    if (typeof name === 'string' && name.length > 0) {
+      out['mcp-name'] = encodeMcpHttpHeaderValue(name);
+    }
+  } else if (method === 'resources/read') {
+    const uri = params?.['uri'];
+    if (typeof uri === 'string' && uri.length > 0) {
+      out['mcp-name'] = encodeMcpHttpHeaderValue(uri);
+    }
+  }
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 export async function createTransportSession(
@@ -28,13 +106,22 @@ export async function createTransportSession(
   let reqSeq = 1;
   let sessionId: string | undefined;
 
-  const buildParams = (params?: Record<string, unknown>): Record<string, unknown> | undefined => {
+  const buildRequestParams = (params?: Record<string, unknown>): Record<string, unknown> | undefined => {
     if (revision === '2026-07-28') {
+      const existingMeta =
+        params && typeof params['_meta'] === 'object' && params['_meta'] !== null && !Array.isArray(params['_meta'])
+          ? (params['_meta'] as Record<string, unknown>)
+          : {};
       return {
         ...(params ?? {}),
         _meta: {
-          ...((params?.['_meta'] as Record<string, unknown> | undefined) ?? {}),
-          protocolVersion: '2026-07-28',
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientInfo': {
+            name: 'vitest-mcp-conformance',
+            version: '0.1.0',
+          },
+          'io.modelcontextprotocol/clientCapabilities': {},
+          ...existingMeta,
         },
       };
     }
@@ -42,45 +129,66 @@ export async function createTransportSession(
   };
 
   if (target.kind === 'handler') {
-    const buildHeaders = (): Record<string, string> => ({
+    const buildHeaders = (
+      isRequest: boolean,
+      method: string,
+      params: Record<string, unknown> | undefined,
+      extraHeaders?: Record<string, string>,
+    ): Record<string, string> => ({
       'mcp-protocol-version': revision,
-      ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+      ...(revision === '2025-11-25' && sessionId ? { 'mcp-session-id': sessionId } : {}),
+      ...(revision === '2026-07-28' && isRequest ? buildModernRequestHeaders(method, params, extraHeaders) : {}),
     });
 
+    const sendRequestDetailed = async (
+      method: string,
+      params?: Record<string, unknown>,
+      extraHeaders?: Record<string, string>,
+    ): Promise<DetailedRequestOutcome> => {
+      const id = reqSeq++;
+      const builtParams = buildRequestParams(params);
+      const req: JsonRpcRequest = {
+        jsonrpc: '2.0',
+        id,
+        method,
+        ...(builtParams !== undefined ? { params: builtParams } : {}),
+      };
+      transcript.push({ revision, direction: 'client->server', payload: req });
+      const resp = await target.handle(req, buildHeaders(true, method, builtParams, extraHeaders));
+      if (resp) {
+        transcript.push({ revision, direction: 'server->client', payload: resp });
+      }
+      return { requestId: id, response: resp };
+    };
+
     return {
+      sendRequestDetailed,
       async sendRequest(method, params) {
-        const req: JsonRpcRequest = {
-          jsonrpc: '2.0',
-          id: reqSeq++,
-          method,
-          ...(buildParams(params) !== undefined ? { params: buildParams(params) } : {}),
-        };
-        transcript.push({ revision, direction: 'client->server', payload: req });
-        const resp = await target.handle(req, buildHeaders());
-        if (!resp) {
+        const { response } = await sendRequestDetailed(method, params);
+        if (!response) {
           throw new Error(`Handler returned null for request method "${method}"`);
         }
-        transcript.push({ revision, direction: 'server->client', payload: resp });
-        return resp;
+        return response;
       },
       async sendNotification(method, params) {
+        const builtParams = revision === '2026-07-28' ? buildRequestParams(params) : params;
         const note: JsonRpcNotification = {
           jsonrpc: '2.0',
           method,
-          ...(buildParams(params) !== undefined ? { params: buildParams(params) } : {}),
+          ...(builtParams !== undefined ? { params: builtParams } : {}),
         };
         transcript.push({ revision, direction: 'client->server', payload: note });
-        const resp = await target.handle(note, buildHeaders());
+        const resp = await target.handle(note, buildHeaders(false, method, builtParams));
         if (resp !== null) {
           transcript.push({ revision, direction: 'server->client', payload: resp });
         }
         return { body: resp };
       },
       setSessionId(id) {
-        sessionId = id;
+        if (revision === '2025-11-25') sessionId = id;
       },
       getSessionId() {
-        return sessionId;
+        return revision === '2025-11-25' ? sessionId : undefined;
       },
       getHar() {
         return undefined;
@@ -95,13 +203,18 @@ export async function createTransportSession(
 
     const doHttpPost = async (
       payload: JsonRpcRequest | JsonRpcNotification,
+      isRequest: boolean,
+      extraHeaders?: Record<string, string>,
     ): Promise<{ status: number; headers: Headers; parsedBody: unknown }> => {
       const bodyText = JSON.stringify(payload);
       const reqHeaders: Record<string, string> = {
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
         'mcp-protocol-version': revision,
-        ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+        ...(revision === '2025-11-25' && sessionId ? { 'mcp-session-id': sessionId } : {}),
+        ...(revision === '2026-07-28' && isRequest
+          ? buildModernRequestHeaders(payload.method, payload.params, extraHeaders)
+          : {}),
         ...(target.headers ?? {}),
       };
 
@@ -116,9 +229,12 @@ export async function createTransportSession(
       const rawText = await resp.text();
       const elapsed = Number((performance.now() - t0).toFixed(2));
 
-      const returnedSession = resp.headers.get('mcp-session-id');
-      if (returnedSession) {
-        sessionId = returnedSession;
+      // Only 2025-11-25 stateful sessions use Mcp-Session-Id; 2026-07-28 removed protocol sessions (SEP-2567)
+      if (revision === '2025-11-25') {
+        const returnedSession = resp.headers.get('mcp-session-id');
+        if (returnedSession) {
+          sessionId = returnedSession;
+        }
       }
 
       if (recordHar) {
@@ -162,47 +278,79 @@ export async function createTransportSession(
         if (ct.includes('text/event-stream')) {
           parsedBody = parseLastSseJsonFrame(rawText);
         } else {
-          parsedBody = JSON.parse(rawText);
+          try {
+            parsedBody = JSON.parse(rawText);
+          } catch {
+            parsedBody = null;
+          }
         }
       }
 
       return { status: resp.status, headers: resp.headers, parsedBody };
     };
 
+    const sendRequestDetailed = async (
+      method: string,
+      params?: Record<string, unknown>,
+      extraHeaders?: Record<string, string>,
+    ): Promise<DetailedRequestOutcome> => {
+      const id = reqSeq++;
+      const builtParams = buildRequestParams(params);
+      const req: JsonRpcRequest = {
+        jsonrpc: '2.0',
+        id,
+        method,
+        ...(builtParams !== undefined ? { params: builtParams } : {}),
+      };
+      transcript.push({ revision, direction: 'client->server', payload: req });
+      const { parsedBody, status, headers } = await doHttpPost(req, true, extraHeaders);
+      const headerMap: Record<string, string> = {};
+      headers.forEach((v, k) => {
+        headerMap[k.toLowerCase()] = v;
+      });
+      const respObj =
+        parsedBody !== null && typeof parsedBody === 'object' && !Array.isArray(parsedBody)
+          ? (parsedBody as JsonRpcResponse)
+          : null;
+      if (respObj) {
+        transcript.push({ revision, direction: 'server->client', payload: respObj });
+      }
+      return {
+        requestId: id,
+        response: respObj,
+        httpStatus: status,
+        httpHeaders: headerMap,
+      };
+    };
+
     return {
+      sendRequestDetailed,
       async sendRequest(method, params) {
-        const req: JsonRpcRequest = {
-          jsonrpc: '2.0',
-          id: reqSeq++,
-          method,
-          ...(buildParams(params) !== undefined ? { params: buildParams(params) } : {}),
-        };
-        transcript.push({ revision, direction: 'client->server', payload: req });
-        const { parsedBody, status } = await doHttpPost(req);
-        if (!parsedBody || typeof parsedBody !== 'object') {
-          throw new Error(`HTTP ${status}: expected JSON-RPC response object for "${method}"`);
+        const { response, httpStatus } = await sendRequestDetailed(method, params);
+        if (!response) {
+          throw new Error(`HTTP ${String(httpStatus)}: expected JSON-RPC response object for "${method}"`);
         }
-        transcript.push({ revision, direction: 'server->client', payload: parsedBody });
-        return parsedBody as JsonRpcResponse;
+        return response;
       },
       async sendNotification(method, params) {
+        const builtParams = revision === '2026-07-28' ? buildRequestParams(params) : params;
         const note: JsonRpcNotification = {
           jsonrpc: '2.0',
           method,
-          ...(buildParams(params) !== undefined ? { params: buildParams(params) } : {}),
+          ...(builtParams !== undefined ? { params: builtParams } : {}),
         };
         transcript.push({ revision, direction: 'client->server', payload: note });
-        const { status, parsedBody } = await doHttpPost(note);
+        const { status, parsedBody } = await doHttpPost(note, false);
         if (parsedBody !== null) {
           transcript.push({ revision, direction: 'server->client', payload: parsedBody });
         }
         return { httpStatus: status, body: parsedBody };
       },
       setSessionId(id) {
-        sessionId = id;
+        if (revision === '2025-11-25') sessionId = id;
       },
       getSessionId() {
-        return sessionId;
+        return revision === '2025-11-25' ? sessionId : undefined;
       },
       getHar() {
         if (!recordHar) return undefined;
@@ -232,10 +380,33 @@ export async function createTransportSession(
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
+  // Drain child.stderr continuously into a bounded 4 KB tail buffer to prevent OS pipe backpressure deadlocks
+  let stderrTail = '';
+  const MAX_STDERR_TAIL = 4096;
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk: string) => {
+    stderrTail += chunk;
+    if (stderrTail.length > MAX_STDERR_TAIL) {
+      stderrTail = stderrTail.slice(-MAX_STDERR_TAIL);
+    }
+  });
+
+  let spawnError: Error | undefined;
+  let exited = false;
+
   const pending = new Map<
     string | number,
     { resolve: (val: JsonRpcResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
   >();
+
+  child.on('error', (err) => {
+    spawnError = err;
+    for (const [, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`Failed to spawn Stdio MCP server "${target.command}": ${err.message}`));
+    }
+    pending.clear();
+  });
 
   const rl = createInterface({ input: child.stdout });
   rl.on('line', (line) => {
@@ -248,85 +419,141 @@ export async function createTransportSession(
         clearTimeout(entry.timer);
         pending.delete(msg.id);
         entry.resolve(msg);
+      } else if (pending.size === 1) {
+        // Still deliver mismatched-id response to the sole pending request so id-correlation checks catch it immediately
+        const [firstId, entry] = pending.entries().next().value!;
+        clearTimeout(entry.timer);
+        pending.delete(firstId);
+        entry.resolve(msg);
       }
     } catch {
-      // ignore non-JSON log lines
+      // ignore non-JSON log lines on stdout
     }
   });
 
   child.on('exit', (code) => {
+    exited = true;
+    const stderrHint = stderrTail.trim() ? ` (stderr: ${stderrTail.trim().slice(-300)})` : '';
     for (const [id, entry] of pending.entries()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error(`Stdio MCP process exited early (code ${String(code)}) while awaiting id=${String(id)}`));
+      entry.reject(
+        new Error(`Stdio MCP process exited early (code ${String(code)}) while awaiting id=${String(id)}${stderrHint}`),
+      );
     }
     pending.clear();
   });
 
-  return {
-    async sendRequest(method, params) {
-      const id = reqSeq++;
-      const req: JsonRpcRequest = {
-        jsonrpc: '2.0',
-        id,
-        method,
-        ...(buildParams(params) !== undefined ? { params: buildParams(params) } : {}),
-      };
-      transcript.push({ revision, direction: 'client->server', payload: req });
+  const sendRequestDetailed = async (
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<DetailedRequestOutcome> => {
+    if (spawnError) {
+      throw new Error(`Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`);
+    }
+    const id = reqSeq++;
+    const builtParams = buildRequestParams(params);
+    const req: JsonRpcRequest = {
+      jsonrpc: '2.0',
+      id,
+      method,
+      ...(builtParams !== undefined ? { params: builtParams } : {}),
+    };
+    transcript.push({ revision, direction: 'client->server', payload: req });
 
-      const resp = await new Promise<JsonRpcResponse>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`Stdio MCP request "${method}" timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-        pending.set(id, { resolve, reject, timer });
-        child.stdin.write(JSON.stringify(req) + '\n');
-      });
-      transcript.push({ revision, direction: 'server->client', payload: resp });
-      return resp;
+    const resp = await new Promise<JsonRpcResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        const stderrHint = stderrTail.trim() ? ` (stderr: ${stderrTail.trim().slice(-300)})` : '';
+        reject(new Error(`Stdio MCP request "${method}" timed out after ${timeoutMs}ms${stderrHint}`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      child.stdin.write(JSON.stringify(req) + '\n');
+    });
+    transcript.push({ revision, direction: 'server->client', payload: resp });
+    return { requestId: id, response: resp };
+  };
+
+  return {
+    sendRequestDetailed,
+    async sendRequest(method, params) {
+      const { response } = await sendRequestDetailed(method, params);
+      if (!response) {
+        throw new Error(`Stdio transport returned null response for "${method}"`);
+      }
+      return response;
     },
     async sendNotification(method, params) {
+      if (spawnError) {
+        throw new Error(`Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`);
+      }
+      const builtParams = revision === '2026-07-28' ? buildRequestParams(params) : params;
       const note: JsonRpcNotification = {
         jsonrpc: '2.0',
         method,
-        ...(buildParams(params) !== undefined ? { params: buildParams(params) } : {}),
+        ...(builtParams !== undefined ? { params: builtParams } : {}),
       };
       transcript.push({ revision, direction: 'client->server', payload: note });
       child.stdin.write(JSON.stringify(note) + '\n');
       return { body: null };
     },
     setSessionId(id) {
-      sessionId = id;
+      if (revision === '2025-11-25') sessionId = id;
     },
     getSessionId() {
-      return sessionId;
+      return revision === '2025-11-25' ? sessionId : undefined;
     },
     getHar() {
       return undefined;
     },
     async close() {
       rl.close();
-      if (!child.killed) {
-        child.stdin.end();
+      if (!exited && child.exitCode === null) {
+        const waitExit = new Promise<void>((resolve) => {
+          child.once('exit', () => resolve());
+        });
+        try {
+          child.stdin.end();
+        } catch {
+          // ignore already-closed stdin
+        }
         child.kill('SIGTERM');
+        const killTimer = setTimeout(() => {
+          if (!exited && child.exitCode === null) {
+            child.kill('SIGKILL');
+          }
+        }, 500);
+        killTimer.unref();
+        await waitExit;
+        clearTimeout(killTimer);
       }
     },
   };
 }
 
-function parseLastSseJsonFrame(rawSse: string): unknown {
+export function parseLastSseJsonFrame(rawSse: string): unknown {
   const events = rawSse.split(/\r?\n\r?\n/);
   let lastParsed: unknown = null;
   for (const evt of events) {
+    let eventType = 'message';
     const dataLines: string[] = [];
     for (const line of evt.split(/\r?\n/)) {
-      if (line.startsWith('data:')) {
+      if (line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventType = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
         dataLines.push(line.slice(5).trimStart());
       }
     }
-    if (dataLines.length > 0) {
+    if (dataLines.length > 0 && (eventType === 'message' || eventType === '')) {
       const joined = dataLines.join('\n').trim();
-      if (joined) {
-        lastParsed = JSON.parse(joined);
+      if (!joined || joined === '[DONE]') continue;
+      try {
+        const candidate: unknown = JSON.parse(joined);
+        if (candidate !== null && typeof candidate === 'object') {
+          lastParsed = candidate;
+        }
+      } catch {
+        // Ignore non-JSON keepalive or sentinel SSE frames
       }
     }
   }
