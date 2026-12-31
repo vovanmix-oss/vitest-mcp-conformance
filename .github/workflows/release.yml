@@ -21,10 +21,16 @@ jobs:
         run: npm install -g npm@11
       - name: Verify runtime dependencies use published npm semver ranges
         run: |
-          if grep -Eq '"(github:|git\+https?:)' package.json; then
-            echo "::error file=package.json::Replace git/github dependency specifiers with published npm semver versions before npm publish."
-            exit 1
-          fi
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const deps = Object.entries(pkg.dependencies || {});
+            const bad = deps.filter(([, v]) => /^(github:|git\+https?:|file:)/.test(String(v)));
+            if (bad.length > 0) {
+              console.error("Non-registry dependencies found:", bad);
+              process.exit(1);
+            }
+          '
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
