@@ -52,7 +52,7 @@ const FORBIDDEN_REDIRECT_SCHEMES = new Set([
 /**
  * Starts a local loopback (`127.0.0.1:0`) OAuth 2.1 mock authorization server supporting:
  * - RFC 8414 `/.well-known/oauth-authorization-server` (with RFC 9207 `iss` parameter support)
- * - RFC 9728 `/.well-known/oauth-protected-resource` + `WWW-Authenticate` challenge header
+ * - RFC 9728 `/.well-known/oauth-protected-resource` (including path-scoped `/.well-known/oauth-protected-resource/*`) + `WWW-Authenticate` challenge header
  * - RFC 7591 Dynamic Client Registration (`POST /register`)
  * - OAuth 2.1 Authorization Code + mandatory PKCE `S256` + RFC 9207 `iss` + RFC 8707 `resource` (`GET /authorize`, `POST /token`)
  */
@@ -99,9 +99,14 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
         });
       }
 
-      if (req.method === 'GET' && url.pathname === '/.well-known/oauth-protected-resource') {
+      if (
+        req.method === 'GET' &&
+        (url.pathname === '/.well-known/oauth-protected-resource' ||
+          url.pathname.startsWith('/.well-known/oauth-protected-resource/'))
+      ) {
+        const suffix = url.pathname.slice('/.well-known/oauth-protected-resource'.length);
         return sendJson(res, 200, {
-          resource: issuerUrl,
+          resource: suffix && suffix !== '/' ? `${issuerUrl}${suffix}` : issuerUrl,
           authorization_servers: [issuerUrl],
           bearer_methods_supported: ['header'],
         });

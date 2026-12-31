@@ -14,9 +14,9 @@ inputs:
     required: false
     default: ''
   revisions:
-    description: 'Comma-separated MCP revisions to verify'
+    description: 'Comma-separated MCP revisions to verify (e.g. 2025-11-25 or 2025-11-25,2026-07-28)'
     required: false
-    default: '2025-11-25,2026-07-28'
+    default: '2025-11-25'
   format:
     description: 'Output format: text, json, sarif, or junit'
     required: false
@@ -43,13 +43,17 @@ runs:
         VMC_OUT: ${{ inputs.output }}
       run: |
         set -euo pipefail
-        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
-          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
-          npm --prefix "${{ github.action_path }}" run build --silent
+        CLI_ENTRY="${{ github.action_path }}/action/cli.mjs"
+        if [ ! -f "$CLI_ENTRY" ]; then
+          if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+            npm --prefix "${{ github.action_path }}" ci --no-audit --no-fund --silent
+            npm --prefix "${{ github.action_path }}" run build --silent
+          fi
+          CLI_ENTRY="${{ github.action_path }}/dist/cli.js"
         fi
         ARGS=("--revisions" "$VMC_REVS" "--format" "$VMC_FMT")
         [ -n "$VMC_URL" ] && ARGS+=("--url" "$VMC_URL")
         [ -n "$VMC_STDIO" ] && ARGS+=("--stdio" "$VMC_STDIO")
         [ -n "$VMC_HAR" ] && ARGS+=("--har" "$VMC_HAR")
         [ -n "$VMC_OUT" ] && ARGS+=("-o" "$VMC_OUT")
-        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"
+        node "$CLI_ENTRY" "${ARGS[@]}"

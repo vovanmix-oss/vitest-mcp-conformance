@@ -1,6 +1,6 @@
 {
   "name": "vitest-mcp-conformance",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Dual-revision (2025-11-25 stateful & 2026-07-28 stateless) Model Context Protocol wire-conformance runner, OAuth 2.1 DCR/PKCE mock server, sanitized HAR recorder, and Vitest matcher plugin.",
   "license": "MIT",
   "author": "vovanmix",
@@ -24,7 +24,8 @@
     "dist",
     "action.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "action"
   ],
   "engines": {
     "node": ">=20.0.0"
@@ -58,8 +59,8 @@
     "testing"
   ],
   "dependencies": {
-    "ci-report-kit": "github:vovanmix-oss/ci-report-kit#v0.1.0",
-    "har-kit": "github:vovanmix-oss/har-kit#v0.1.0"
+    "ci-report-kit": "git+https://github.com/vovanmix-oss/ci-report-kit.git#2c9dead4437af7019cea138f314eb255f1247d9a",
+    "har-kit": "git+https://github.com/vovanmix-oss/har-kit.git#4bebb8653831f014242706e58e771db1eac4df0f"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",

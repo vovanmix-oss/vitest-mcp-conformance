@@ -450,6 +450,14 @@ describe('vitest-mcp-conformance — authentic 2025-11-25 & 2026-07-28 HTTP/SSE 
           res.end(JSON.stringify({ error: 'unauthorized' }));
           return;
         }
+        if (req.method === 'DELETE') {
+          res.writeHead(204).end();
+          return;
+        }
+        if (req.method !== 'POST') {
+          res.writeHead(405).end();
+          return;
+        }
         const chunks: Buffer[] = [];
         req.on('data', (c: Buffer) => chunks.push(c));
         req.on('end', () => {
@@ -713,5 +721,326 @@ rl.on('line', (line) => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('streams keep-alive SSE without hanging, ignores trailing SSE notifications, sends 2025-11-25 HTTP DELETE teardown, and redacts .ts.net / ULA IPv6 via har-kit v0.1.1', async () => {
+    // 1. Unit test parseLastSseJsonFrame with trailing server notification + colliding-id server request
+    const rawWithTrailing = [
+      'event: message\ndata: {"jsonrpc":"2.0","id":7,"method":"roots/list"}',
+      'event: message\ndata: {"jsonrpc":"2.0","id":7,"result":{"ok":true}}',
+      'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"trailing"}}',
+    ].join('\n\n') + '\n\n';
+    expect(parseLastSseJsonFrame(rawWithTrailing, 7)).toEqual({
+      jsonrpc: '2.0',
+      id: 7,
+      result: { ok: true },
+    });
+
+    // 2. RFC 9728 path-scoped protected resource metadata (/.well-known/oauth-protected-resource/mcp)
+    const oauth = await startMockOAuth21Server();
+    try {
+      const scopedMeta = await fetch(`${oauth.issuerUrl}/.well-known/oauth-protected-resource/mcp`);
+      expect(scopedMeta.status).toBe(200);
+      const scopedJson = (await scopedMeta.json()) as { resource: string; authorization_servers: string[] };
+      expect(scopedJson.resource).toBe(`${oauth.issuerUrl}/mcp`);
+      expect(scopedJson.authorization_servers).toEqual([oauth.issuerUrl]);
+    } finally {
+      await oauth.close();
+    }
+
+    // 3. Keep-alive SSE HTTP server that NEVER calls res.end() on SSE responses + tracks HTTP DELETE teardown
+    const openSockets = new Set<import('node:net').Socket>();
+    const openResponses = new Set<import('node:http').ServerResponse>();
+    let deleteSessionHeader: string | undefined;
+
+    const sseKeepAliveServer = createServer((req, res) => {
+      if (req.method === 'DELETE') {
+        deleteSessionHeader = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'] : undefined;
+        res.writeHead(204).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const msg = JSON.parse(Buffer.concat(chunks).toString('utf8')) as JsonRpcRequest | JsonRpcNotification;
+        if (!('id' in msg)) {
+          res.writeHead(202).end();
+          return;
+        }
+
+        let reply: JsonRpcResponse;
+        if (msg.method === 'initialize') {
+          reply = {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: '2025-11-25',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'keepalive-sse-mcp', version: '1.0.0' },
+            },
+          };
+        } else if (msg.method === 'ping') {
+          reply = { jsonrpc: '2.0', id: msg.id, result: {} };
+        } else if (msg.method === 'tools/list') {
+          reply = {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              tools: [
+                {
+                  name: 'net_diag',
+                  description: 'Returns internal host info',
+                  inputSchema: { type: 'object', properties: {} },
+                },
+              ],
+            },
+          };
+        } else if (msg.method === 'tools/call') {
+          if (msg.params?.['name'] !== 'net_diag') {
+            reply = { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Unknown tool' } };
+          } else {
+            reply = {
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                content: [
+                  {
+                    type: 'text',
+                    text: 'Connected to build-node.tail99a1.ts.net on [fd00::1234]:8443',
+                  },
+                ],
+              },
+            };
+          }
+        } else {
+          reply = { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } };
+        }
+
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+          'mcp-session-id': 'sess-keepalive-2025',
+        });
+        openResponses.add(res);
+        res.on('close', () => openResponses.delete(res));
+
+        // Emit leading notification, actual response, and trailing notification in open SSE stream (NO res.end()!)
+        res.write(
+          'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":10}}\n\n',
+        );
+        setTimeout(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(
+              `event: message\ndata: ${JSON.stringify(reply)}\n\n` +
+                'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/message","params":{"data":"after-reply"}}\n\n',
+            );
+          }
+        }, 10);
+      });
+    });
+    sseKeepAliveServer.on('connection', (sock) => {
+      openSockets.add(sock);
+      sock.on('close', () => openSockets.delete(sock));
+    });
+
+    await new Promise<void>((resolve) => sseKeepAliveServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (sseKeepAliveServer.address() as AddressInfo).port;
+
+    try {
+      const t0 = performance.now();
+      // Omit revisions option to verify default revisions === ['2025-11-25']
+      const report = await runMcpConformance(
+        {
+          kind: 'http',
+          url: `http://127.0.0.1:${port}/mcp`,
+          timeoutMs: 3000,
+        },
+        {
+          sampleToolCalls: [{ name: 'net_diag' }],
+          recordHar: true,
+        },
+      );
+      const elapsed = performance.now() - t0;
+
+      expect(report.passed).toBe(true);
+      expect(report.revisions.map((r) => r.revision)).toEqual(['2025-11-25']);
+      expect(elapsed).toBeLessThan(1500);
+      expect(deleteSessionHeader).toBe('sess-keepalive-2025');
+
+      const harJson = JSON.stringify(report.sanitizedHar);
+      expect(harJson).not.toContain('tail99a1.ts.net');
+      expect(harJson).not.toContain('fd00::1234');
+      expect(scanHarLeaks(report.sanitizedHar!)).toHaveLength(0);
+    } finally {
+      for (const r of openResponses) {
+        r.destroy();
+      }
+      for (const s of openSockets) {
+        s.destroy();
+      }
+      await new Promise<void>((resolve) => sseKeepAliveServer.close(() => resolve()));
+    }
+  });
+
+  it('supports SDK-compatible { kind: "in-memory", transport } linked pairs and warns when --har is combined with --stdio', async () => {
+    // Minimal linked transport pair matching @modelcontextprotocol/sdk InMemoryTransport.createLinkedPair()
+    function createLinkedInMemoryPair() {
+      const client: import('../src/types.js').McpJsonRpcTransportLike = {
+        async start() {},
+        async send(msg) {
+          queueMicrotask(() => server.onmessage?.(msg));
+        },
+        async close() {
+          client.onclose?.();
+          server.onclose?.();
+        },
+      };
+      const server: import('../src/types.js').McpJsonRpcTransportLike = {
+        async start() {},
+        async send(msg) {
+          queueMicrotask(() => client.onmessage?.(msg));
+        },
+        async close() {
+          server.onclose?.();
+          client.onclose?.();
+        },
+      };
+      return [client, server] as const;
+    }
+
+    const dispatch = createStrictDualEraDispatcher(false);
+    const [clientTransport, serverTransport] = createLinkedInMemoryPair();
+    let closed = false;
+    clientTransport.onclose = () => {
+      closed = true;
+    };
+
+    serverTransport.onmessage = (raw) => {
+      const msg = raw as JsonRpcRequest | JsonRpcNotification;
+      if ('id' in msg) {
+        // Send an unsolicited notification first to ensure in-memory transport ignores it
+        void serverTransport.send({
+          jsonrpc: '2.0',
+          method: 'notifications/message',
+          params: { level: 'debug', data: 'in-memory progress' },
+        });
+      }
+      const { response } = dispatch(msg, { 'mcp-protocol-version': '2025-11-25' });
+      if (response) {
+        void serverTransport.send(response as unknown as JsonRpcRequest);
+      }
+    };
+
+    const report = await runMcpConformance(
+      {
+        kind: 'in-memory',
+        name: 'sdk-linked-pair',
+        transport: clientTransport,
+      },
+      {
+        sampleToolCalls: [{ name: 'add_numbers', arguments: { a: 4, b: 5 } }],
+      },
+    );
+    expect(report.passed).toBe(true);
+    expect(report.targetDescription).toBe('sdk-linked-pair');
+    expect(closed).toBe(true);
+
+    // Verify CLI warning on --stdio + --har
+    const dir = await mkdtemp(join(tmpdir(), 'vmc-warn-'));
+    try {
+      const script = join(dir, 'noop-mcp.mjs');
+      await writeFile(
+        script,
+        `import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (!('id' in m)) return;
+  if (m.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'noop', version: '1.0.0' } } }) + '\\n');
+  } else if (m.method === 'ping') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: {} }) + '\\n');
+  } else if (m.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [] } }) + '\\n');
+  } else {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'Not found' } }) + '\\n');
+  }
+});
+`,
+        'utf8',
+      );
+      const stderrChunks: string[] = [];
+      const origWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array) => {
+        stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+        return true;
+      }) as typeof process.stderr.write;
+      try {
+        const code = await runCli([
+          '--stdio',
+          `"${process.execPath}" "${script}"`,
+          '--har',
+          join(dir, 'ignored.har'),
+          '--format',
+          'json',
+          '-o',
+          join(dir, 'report.json'),
+        ]);
+        expect(code).toBe(0);
+      } finally {
+        process.stderr.write = origWrite;
+      }
+      expect(stderrChunks.join('')).toContain('ignoring --har for --stdio target');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails fast on illegal notification reply over keep-alive SSE and on in-memory transport close', async () => {
+    const sockets = new Set<import('node:net').Socket>();
+    const badNotifServer = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'keep-alive' });
+        res.write('event: message\ndata: {"jsonrpc":"2.0","id":null,"result":{"illegal":true}}\n\n');
+      });
+    });
+    badNotifServer.on('connection', (s) => {
+      sockets.add(s);
+      s.on('close', () => sockets.delete(s));
+    });
+    await new Promise<void>((resolve) => badNotifServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (badNotifServer.address() as AddressInfo).port;
+    try {
+      const t0 = performance.now();
+      const rep = await runMcpConformance({
+        kind: 'http',
+        url: `http://127.0.0.1:${port}/mcp`,
+        timeoutMs: 2500,
+      });
+      const elapsed = performance.now() - t0;
+      const mcp002 = rep.revisions[0]?.checks.find((c) => c.id === 'MCP-002');
+      expect(mcp002?.status).toBe('failed');
+      expect(elapsed).toBeLessThan(1500);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => badNotifServer.close(() => resolve()));
+    }
+
+    const closingTransport: import('../src/types.js').McpJsonRpcTransportLike = {
+      async send() {
+        queueMicrotask(() => closingTransport.onclose?.());
+      },
+    };
+    const t1 = performance.now();
+    const closeRep = await runMcpConformance({
+      kind: 'in-memory',
+      transport: closingTransport,
+      timeoutMs: 2500,
+    });
+    expect(closeRep.passed).toBe(false);
+    expect(closeRep.revisions[0]?.checks[0]?.message).toContain('closed while awaiting response');
+    expect(performance.now() - t1).toBeLessThan(1000);
   });
 });

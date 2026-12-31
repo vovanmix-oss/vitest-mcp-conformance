@@ -7,7 +7,7 @@ import { serializeJUnit } from 'ci-report-kit';
 import { conformanceReportToJUnit, conformanceReportToSarif, runMcpConformance } from './conformance.js';
 import type { McpProtocolRevision, McpTransportTarget } from './types.js';
 
-const HELP = `vitest-mcp-conformance — Dual-revision (2025-11-25 & 2026-07-28) MCP protocol conformance runner
+const HELP = `vitest-mcp-conformance — Model Context Protocol wire-conformance runner (2025-11-25 default, opt-in 2026-07-28)
 
 Usage:
   vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header <Bearer ...>] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit] [--har trace.har] [-o report.out]
@@ -143,6 +143,12 @@ export async function runCli(rawArgv: string[]): Promise<number> {
     }
 
     const harOut = flags.get('--har');
+    if (harOut && target.kind !== 'http') {
+      process.stderr.write(
+        'vitest-mcp-conformance warning: --har only records HTTP/SSE transport traffic; ignoring --har for --stdio target.\n',
+      );
+    }
+
     const format = flags.get('--format') ?? 'text';
     if (!VALID_FORMATS.has(format)) {
       throw new Error(`Invalid --format "${format}"; expected text, json, sarif, or junit`);
@@ -151,7 +157,7 @@ export async function runCli(rawArgv: string[]): Promise<number> {
 
     const report = await runMcpConformance(target, {
       revisions,
-      recordHar: Boolean(harOut) || target.kind === 'http',
+      recordHar: target.kind === 'http',
     });
 
     if (harOut && report.sanitizedHar) {
