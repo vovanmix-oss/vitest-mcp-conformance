@@ -157,7 +157,7 @@ export async function runCli(rawArgv: string[]): Promise<number> {
 
     const report = await runMcpConformance(target, {
       revisions,
-      recordHar: target.kind === 'http' && (Boolean(harOut) || true),
+      recordHar: target.kind === 'http',
     });
 
     if (harOut && report.sanitizedHar) {

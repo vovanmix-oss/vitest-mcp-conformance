@@ -263,12 +263,21 @@ export async function createTransportSession(
       }
     };
 
+    const prevOnClose = transport.onclose;
     transport.onerror = (err: Error) => {
       for (const [, entry] of pending.entries()) {
         clearTimeout(entry.timer);
         entry.reject(err);
       }
       pending.clear();
+    };
+    transport.onclose = () => {
+      for (const [, entry] of pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error('In-memory MCP transport closed while awaiting response'));
+      }
+      pending.clear();
+      prevOnClose?.();
     };
 
     if (typeof transport.start === 'function') {
@@ -356,6 +365,7 @@ export async function createTransportSession(
         pending.clear();
         transport.onmessage = undefined;
         transport.onerror = undefined;
+        transport.onclose = prevOnClose;
         if (typeof transport.close === 'function') {
           await transport.close();
         }
@@ -417,15 +427,8 @@ export async function createTransportSession(
             const obj = parseSseEventBlock(block);
             if (!obj || isServerInitiatedMessage(obj)) continue;
             if (Object.hasOwn(obj, 'id')) {
-              if (expectedRequestId !== undefined && obj['id'] === expectedRequestId) {
-                matchedResponse = obj;
-                return true;
-              }
-              fallbackResponse = obj;
-              if (expectedRequestId !== undefined) {
-                matchedResponse = obj;
-                return true;
-              }
+              matchedResponse = obj;
+              return true;
             } else if (Object.hasOwn(obj, 'result') || Object.hasOwn(obj, 'error')) {
               fallbackResponse = obj;
             }

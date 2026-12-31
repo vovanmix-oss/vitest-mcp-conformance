@@ -935,6 +935,38 @@ var PRIVATE_IPV4_RE = new RegExp(`\\b${PRIVATE_IPV4_BODY}\\b`, "g");
 var PRIVATE_IPV4_EXACT_RE = new RegExp(`^${PRIVATE_IPV4_BODY}$`);
 var PRIVATE_IPV6_ULA_RE = /\[\s*::1\s*\]|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?\b|(?:^|(?<=[^0-9a-f:]))::1(?=$|[^0-9a-f:])/gi;
 var PRIVATE_IPV6_ULA_EXACT_RE = /^(?:::1|(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?|::ffff:(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)[0-9.]+)$/i;
+function isPrivateOrLoopbackIpv6(rawInner) {
+  const lower = rawInner.toLowerCase();
+  if (PRIVATE_IPV6_ULA_EXACT_RE.test(lower))
+    return true;
+  const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(lower);
+  if (hexMapped) {
+    const hi = parseInt(hexMapped[1], 16);
+    const lo = parseInt(hexMapped[2], 16);
+    const ipv4 = `${hi >> 8 & 255}.${hi & 255}.${lo >> 8 & 255}.${lo & 255}`;
+    return ipv4.startsWith("127.") || PRIVATE_IPV4_EXACT_RE.test(ipv4);
+  }
+  return false;
+}
+function isLikelyBasicAuthToken(token) {
+  const normalized = token.replace(/-/g, "+").replace(/_/g, "/");
+  if (!/^[A-Za-z0-9+/]+=*$/.test(normalized))
+    return false;
+  const padded = normalized.length % 4 === 0 ? normalized : normalized + "=".repeat(4 - normalized.length % 4);
+  try {
+    const decoded = Buffer.from(padded, "base64").toString("utf8");
+    if (!decoded.includes(":"))
+      return false;
+    for (let i = 0; i < decoded.length; i++) {
+      const code = decoded.charCodeAt(i);
+      if (code < 32 || code === 127 || code === 65533)
+        return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 var PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)\b/gi;
 var PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)$/i;
 var EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b/g;
@@ -1015,7 +1047,7 @@ function redactHarWithReport(har, options) {
     }
     if (host.startsWith("[") && host.endsWith("]")) {
       const inner = host.slice(1, -1);
-      if (PRIVATE_IPV6_ULA_EXACT_RE.test(inner)) {
+      if (isPrivateOrLoopbackIpv6(inner)) {
         if (inner.toLowerCase() !== "fd00::" && !inner.toLowerCase().startsWith("fdff::")) {
           record("opsec-private-ip", entryIndex, location, entryUrl, "private-ipv6-ula", inner);
           parsed.hostname = `[${maskPrivateIpv6(inner)}]`;
@@ -1113,6 +1145,8 @@ function redactHarWithReport(har, options) {
         if ((det.name === "bearer-inline" || det.name === "basic-inline") && group1) {
           if (isAlreadyRedacted(group1))
             return match;
+          if (det.name === "basic-inline" && !isLikelyBasicAuthToken(group1))
+            return match;
           const scheme = det.name === "basic-inline" ? "Basic" : "Bearer";
           const tag = det.name === "basic-inline" ? "basic" : "bearer";
           record(det.category, entryIndex, location, entryUrl, det.name, group1);
@@ -1178,7 +1212,7 @@ function redactHarWithReport(har, options) {
           record("opsec-private-ip", entryIdx, "serverIPAddress", originalUrl, "private-ipv4", entry.serverIPAddress);
           entry.serverIPAddress = maskPrivateIpv4(entry.serverIPAddress);
         }
-      } else if (PRIVATE_IPV6_ULA_EXACT_RE.test(entry.serverIPAddress)) {
+      } else if (isPrivateOrLoopbackIpv6(entry.serverIPAddress)) {
         if (!entry.serverIPAddress.toLowerCase().startsWith("fdff::") && entry.serverIPAddress.toLowerCase() !== "fd00::") {
           record("opsec-private-ip", entryIdx, "serverIPAddress", originalUrl, "private-ipv6-ula", entry.serverIPAddress);
           entry.serverIPAddress = maskPrivateIpv6(entry.serverIPAddress);
@@ -1361,8 +1395,10 @@ function scrubHeaderArray(headers, sensitiveHeaders, entryIdx, locPrefix, url, m
   }
 }
 function scrubRequestUrl(rawUrl, sensitiveParams, maskValue, scrubNonSensitiveVal, scrubHostOpsec, onParamRedacted) {
+  const RELATIVE_PLACEHOLDER_ORIGIN = "http://har-kit.invalid";
+  const isRelative = !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl) && rawUrl.startsWith("/");
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = isRelative ? new URL(rawUrl, RELATIVE_PLACEHOLDER_ORIGIN) : new URL(rawUrl);
     let changed = scrubHostOpsec(parsed);
     if (parsed.username && parsed.username !== "REDACTED") {
       onParamRedacted("url-username", decodeURIComponent(parsed.username));
@@ -1434,7 +1470,10 @@ function scrubRequestUrl(rawUrl, sensitiveParams, maskValue, scrubNonSensitiveVa
         changed = true;
       }
     }
-    return changed ? parsed.toString() : rawUrl;
+    if (!changed)
+      return rawUrl;
+    const rendered = parsed.toString();
+    return isRelative && rendered.startsWith(RELATIVE_PLACEHOLDER_ORIGIN) ? rendered.slice(RELATIVE_PLACEHOLDER_ORIGIN.length) : rendered;
   } catch {
     return rawUrl;
   }
@@ -1829,12 +1868,21 @@ async function createTransportSession(target, revision, transcript, recordHar) {
         entry.resolve(rpcResp);
       }
     };
+    const prevOnClose = transport.onclose;
     transport.onerror = (err) => {
       for (const [, entry] of pending2.entries()) {
         clearTimeout(entry.timer);
         entry.reject(err);
       }
       pending2.clear();
+    };
+    transport.onclose = () => {
+      for (const [, entry] of pending2.entries()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("In-memory MCP transport closed while awaiting response"));
+      }
+      pending2.clear();
+      prevOnClose?.();
     };
     if (typeof transport.start === "function") {
       try {
@@ -1913,6 +1961,7 @@ async function createTransportSession(target, revision, transcript, recordHar) {
         pending2.clear();
         transport.onmessage = void 0;
         transport.onerror = void 0;
+        transport.onclose = prevOnClose;
         if (typeof transport.close === "function") {
           await transport.close();
         }
@@ -1959,15 +2008,8 @@ async function createTransportSession(target, revision, transcript, recordHar) {
             const obj = parseSseEventBlock(block);
             if (!obj || isServerInitiatedMessage(obj)) continue;
             if (Object.hasOwn(obj, "id")) {
-              if (expectedRequestId !== void 0 && obj["id"] === expectedRequestId) {
-                matchedResponse = obj;
-                return true;
-              }
-              fallbackResponse = obj;
-              if (expectedRequestId !== void 0) {
-                matchedResponse = obj;
-                return true;
-              }
+              matchedResponse = obj;
+              return true;
             } else if (Object.hasOwn(obj, "result") || Object.hasOwn(obj, "error")) {
               fallbackResponse = obj;
             }
@@ -2919,7 +2961,7 @@ async function runCli(rawArgv) {
     const outPath = flags.get("-o") ?? flags.get("--output");
     const report = await runMcpConformance(target, {
       revisions,
-      recordHar: target.kind === "http" && (Boolean(harOut) || true)
+      recordHar: target.kind === "http"
     });
     if (harOut && report.sanitizedHar) {
       await mkdir(dirname(harOut), { recursive: true });

@@ -59,8 +59,8 @@
     "testing"
   ],
   "dependencies": {
-    "ci-report-kit": "git+https://github.com/vovanmix-oss/ci-report-kit.git#71514cec2bedd59b8408911bb827fb791d9afd29",
-    "har-kit": "git+https://github.com/vovanmix-oss/har-kit.git#7177901a1df46368446046e6bd715aea69053902"
+    "ci-report-kit": "git+https://github.com/vovanmix-oss/ci-report-kit.git#2c9dead4437af7019cea138f314eb255f1247d9a",
+    "har-kit": "git+https://github.com/vovanmix-oss/har-kit.git#4bebb8653831f014242706e58e771db1eac4df0f"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",

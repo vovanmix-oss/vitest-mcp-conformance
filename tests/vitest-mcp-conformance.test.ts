@@ -996,4 +996,51 @@ rl.on('line', (line) => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('fails fast on illegal notification reply over keep-alive SSE and on in-memory transport close', async () => {
+    const sockets = new Set<import('node:net').Socket>();
+    const badNotifServer = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'keep-alive' });
+        res.write('event: message\ndata: {"jsonrpc":"2.0","id":null,"result":{"illegal":true}}\n\n');
+      });
+    });
+    badNotifServer.on('connection', (s) => {
+      sockets.add(s);
+      s.on('close', () => sockets.delete(s));
+    });
+    await new Promise<void>((resolve) => badNotifServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (badNotifServer.address() as AddressInfo).port;
+    try {
+      const t0 = performance.now();
+      const rep = await runMcpConformance({
+        kind: 'http',
+        url: `http://127.0.0.1:${port}/mcp`,
+        timeoutMs: 2500,
+      });
+      const elapsed = performance.now() - t0;
+      const mcp002 = rep.revisions[0]?.checks.find((c) => c.id === 'MCP-002');
+      expect(mcp002?.status).toBe('failed');
+      expect(elapsed).toBeLessThan(1500);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => badNotifServer.close(() => resolve()));
+    }
+
+    const closingTransport: import('../src/types.js').McpJsonRpcTransportLike = {
+      async send() {
+        queueMicrotask(() => closingTransport.onclose?.());
+      },
+    };
+    const t1 = performance.now();
+    const closeRep = await runMcpConformance({
+      kind: 'in-memory',
+      transport: closingTransport,
+      timeoutMs: 2500,
+    });
+    expect(closeRep.passed).toBe(false);
+    expect(closeRep.revisions[0]?.checks[0]?.message).toContain('closed while awaiting response');
+    expect(performance.now() - t1).toBeLessThan(1000);
+  });
 });
