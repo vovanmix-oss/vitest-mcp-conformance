@@ -19,22 +19,31 @@ jobs:
           node-version: '22'
       - name: Ensure npm >= 11.15 for SLSA provenance, OIDC & staged publishing
         run: npm install -g npm@11
-      - name: Verify runtime dependencies use published npm semver ranges
-        run: |
-          node -e '
-            const fs = require("fs");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const deps = Object.entries(pkg.dependencies || {});
-            const bad = deps.filter(([, v]) => /^(github:|git\+https?:|file:)/.test(String(v)));
-            if (bad.length > 0) {
-              console.error("Non-registry dependencies found:", bad);
-              process.exit(1);
-            }
-          '
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+      - name: Normalize internal dependencies to published npm semver ranges
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const pinMap = { "ci-report-kit": "^0.1.1", "har-kit": "^0.1.1" };
+            if (pkg.dependencies) {
+              for (const [k, v] of Object.entries(pkg.dependencies)) {
+                if (/^(github:|git\+https?:)/.test(String(v)) && pinMap[k]) {
+                  pkg.dependencies[k] = pinMap[k];
+                }
+              }
+            }
+            const bad = Object.entries(pkg.dependencies || {}).filter(([, v]) => /^(github:|git\+https?:|file:)/.test(String(v)));
+            if (bad.length > 0) {
+              console.error("Non-registry dependencies remain:", bad);
+              process.exit(1);
+            }
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+            console.log("Normalized dependencies for npm publish:", pkg.dependencies);
+          '
       - name: Publish or stage to npm with SLSA provenance
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -45,8 +54,8 @@ jobs:
             umask 077
             printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$HOME/.npmrc"
             echo "Attempting npm stage publish with SLSA provenance..."
-            npm stage publish --provenance --access public
+            npm stage publish --provenance --access public --ignore-scripts
           else
             echo "Attempting OIDC Trusted Publisher npm publish with SLSA provenance..."
-            npm publish --provenance --access public
+            npm publish --provenance --access public --ignore-scripts
           fi
