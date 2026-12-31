@@ -1,0 +1,41 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Ensure npm >= 11.5 for SLSA provenance & OIDC trusted publishing
+        run: npm install -g npm@11
+      - name: Verify runtime dependencies use published npm semver ranges
+        run: |
+          if grep -Eq '"(github:|git\+https?:)' package.json; then
+            echo "::error file=package.json::Replace git/github dependency specifiers with published npm semver versions before npm publish."
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - name: Publish to npm with SLSA provenance
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            umask 077
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$HOME/.npmrc"
+          fi
+          npm publish --provenance --access public
+          rm -f "$HOME/.npmrc"
