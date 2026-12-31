@@ -18,7 +18,7 @@
     }
   },
   "bin": {
-    "vitest-mcp-conformance": "./dist/cli.js"
+    "vitest-mcp-conformance": "dist/cli.js"
   },
   "files": [
     "dist",

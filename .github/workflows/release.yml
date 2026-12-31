@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Ensure npm >= 11.5 for SLSA provenance & OIDC trusted publishing
+      - name: Ensure npm >= 11.15 for SLSA provenance, OIDC & staged publishing
         run: npm install -g npm@11
       - name: Verify runtime dependencies use published npm semver ranges
         run: |
@@ -35,13 +35,18 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
-      - name: Publish to npm with SLSA provenance
+      - name: Publish or stage to npm with SLSA provenance
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          set -e
+          trap 'rm -f "$HOME/.npmrc"' EXIT
           if [ -n "$NPM_TOKEN" ]; then
             umask 077
             printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$HOME/.npmrc"
+            echo "Attempting npm stage publish with SLSA provenance..."
+            npm stage publish --provenance --access public
+          else
+            echo "Attempting OIDC Trusted Publisher npm publish with SLSA provenance..."
+            npm publish --provenance --access public
           fi
-          npm publish --provenance --access public
-          rm -f "$HOME/.npmrc"
