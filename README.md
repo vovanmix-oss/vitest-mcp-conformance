@@ -53,12 +53,20 @@ npx vitest-mcp-conformance --stdio "node ./dist/mcp-server.js" --revisions 2025-
 ```
 
 ```yaml
-- uses: vovanmix-oss/vitest-mcp-conformance@v0.1.1
+- uses: vovanmix-oss/vitest-mcp-conformance@v1
   with:
     stdio: 'node ./dist/mcp-server.js'
     revisions: '2025-11-25'
     format: 'sarif'
     output: 'mcp-conformance.sarif'
+```
+
+## Live Wire-Protocol Verification (`npm run verify:real`)
+
+Run a live loopback Streamable HTTP MCP `2025-11-25` server through the full initialize, tool-discovery, tool-invocation, unknown-method error-code, and `DELETE` session-teardown wire suite in one command:
+
+```bash
+npm run build && npm run verify:real
 ```
 
 ## Ecosystem (`vovanmix-oss`)

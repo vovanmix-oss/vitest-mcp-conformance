@@ -37,7 +37,8 @@
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "verify:real": "node scripts/verify-real-corpus.mjs"
   },
   "repository": {
     "type": "git",
