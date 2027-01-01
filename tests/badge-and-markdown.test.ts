@@ -1,16 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import { formatConformanceMarkdownReport, renderConformanceBadgeSvg } from '../src/badge.js';
+import type { ConformanceSuiteReport } from '../src/types.js';
 
 describe('SVG conformance badge and PR markdown scorecard', () => {
   it('renders passing SVG badge and sticky PR markdown table', () => {
-    const mockReport = {
+    const mockReport: ConformanceSuiteReport = {
       targetDescription: 'http://127.0.0.1:3000/mcp',
       passed: true,
+      normalizedTranscript: [],
       revisions: [
         {
-          revision: '2025-11-25' as const,
+          revision: '2025-11-25',
           passed: true,
-          checks: [{ id: 'MCP-INIT', title: 'Initialize handshake', status: 'passed' as const, durationMs: 4 }],
+          checks: [
+            {
+              id: 'MCP-INIT',
+              revision: '2025-11-25',
+              title: 'Initialize handshake',
+              status: 'passed',
+              durationMs: 4,
+            },
+          ],
         },
       ],
     };
