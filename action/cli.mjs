@@ -231,7 +231,10 @@ var SarifBuilder = class {
       tool: {
         driver: {
           name: this.opts.toolName,
-          ...this.opts.toolVersion ? { version: this.opts.toolVersion, semanticVersion: this.opts.toolVersion } : {},
+          ...this.opts.toolVersion ? {
+            version: this.opts.toolVersion,
+            .../^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(this.opts.toolVersion) ? { semanticVersion: this.opts.toolVersion } : {}
+          } : {},
           ...this.opts.informationUri ? { informationUri: this.opts.informationUri } : {},
           ...this.opts.organization ? { organization: this.opts.organization } : {},
           ...rules.length > 0 ? { rules } : {}
@@ -264,6 +267,13 @@ var SarifBuilder = class {
     };
   }
 };
+function resolveEffectiveResultLevel(res, run, rulesById) {
+  if (res.level !== void 0)
+    return res.level;
+  const indexedRule = res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex] : void 0;
+  const rule = indexedRule ?? (res.ruleId ? rulesById ? rulesById.get(res.ruleId) : run.tool.driver.rules?.find((r) => r.id === res.ruleId) : void 0);
+  return rule?.defaultConfiguration?.level ?? "warning";
+}
 
 // node_modules/ci-report-kit/dist/junit.js
 var JUnitBuilder = class {
@@ -451,17 +461,18 @@ function sarifToJUnit(log, options) {
   const builder = new JUnitBuilder("SARIF Static Analysis");
   for (const run of log.runs) {
     const toolName = run.tool.driver.name;
+    const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     const cases = [];
     const triggeredRules = /* @__PURE__ */ new Set();
     for (const res of run.results) {
       const effectiveRuleId = res.ruleId ?? (res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex]?.id : void 0) ?? "unknown-rule";
       triggeredRules.add(effectiveRuleId);
       const loc = res.locations?.[0]?.physicalLocation;
-      const uri = loc?.artifactLocation.uri;
+      const uri = loc?.artifactLocation?.uri;
       const line = loc?.region?.startLine;
       const col = loc?.region?.startColumn;
       const locLabel = uri ? `${uri}${line ? `:${line}` : ""}${col ? `:${col}` : ""}` : "global";
-      const level = res.level ?? "warning";
+      const level = resolveEffectiveResultLevel(res, run, rulesById);
       const isSuppressed = Boolean(res.suppressions && res.suppressions.length > 0);
       if (isSuppressed) {
         cases.push({
@@ -479,7 +490,7 @@ function sarifToJUnit(log, options) {
           `Rule: ${effectiveRuleId}`,
           `Severity: ${level}`,
           `Location: ${locLabel}`,
-          `Message: ${res.message.text}`
+          `Message: ${res.message?.text ?? res.message?.id ?? ""}`
         ];
         if (loc?.region?.snippet?.text) {
           detailsLines.push(`Snippet: ${loc.region.snippet.text}`);
@@ -491,7 +502,7 @@ function sarifToJUnit(log, options) {
           ...line !== void 0 ? { line } : {},
           failures: [
             {
-              message: res.message.text,
+              message: res.message?.text ?? res.message?.id ?? "",
               type: `${level}:${effectiveRuleId}`,
               details: detailsLines.join("\n")
             }
@@ -522,6 +533,47 @@ function sarifToJUnit(log, options) {
     });
   }
   return builder.build();
+}
+
+// src/badge.ts
+function renderConformanceBadgeSvg(report) {
+  const revLabel = report.revisions.map((r) => r.revision).join(" + ") || "2025-11-25";
+  const left = `MCP ${revLabel}`;
+  const right = report.passed ? "conformance passing" : "conformance failing";
+  const color = report.passed ? "#0f766e" : "#b91c1c";
+  const leftWidth = Math.max(96, left.length * 7 + 16);
+  const rightWidth = Math.max(126, right.length * 6.8 + 16);
+  const totalWidth = Math.round(leftWidth + rightWidth);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="20" role="img" aria-label="${left}: ${right}">
+  <title>${left}: ${right}</title>
+  <clipPath id="r"><rect width="${totalWidth}" height="20" rx="3" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="${leftWidth}" height="20" fill="#1e293b"/>
+    <rect x="${leftWidth}" width="${rightWidth}" height="20" fill="${color}"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">
+    <text x="${Math.round(leftWidth / 2)}" y="14">${left}</text>
+    <text x="${Math.round(leftWidth + rightWidth / 2)}" y="14">${right}</text>
+  </g>
+</svg>
+`;
+}
+function formatConformanceMarkdownReport(report) {
+  const lines = [
+    "<!-- vovanmix-oss:vitest-mcp-conformance -->",
+    `### MCP Wire Conformance (${report.passed ? "PASSED" : "FAILED"})`,
+    "",
+    `Target: \`${report.targetDescription}\``,
+    "",
+    "| Revision | Check ID | Check | Status | Latency |",
+    "| :--- | :--- | :--- | :--- | ---: |"
+  ];
+  for (const rev of report.revisions) {
+    for (const c of rev.checks) {
+      lines.push(`| \`${rev.revision}\` | \`${c.id}\` | ${c.title} | **${c.status}** | ${c.durationMs}ms |`);
+    }
+  }
+  return lines.join("\n") + "\n";
 }
 
 // node_modules/har-kit/dist/validate.js
@@ -815,6 +867,9 @@ var DEFAULT_SENSITIVE_HEADERS = /* @__PURE__ */ new Set([
   "apikey",
   "x-goog-api-key",
   "x-anthropic-api-key",
+  "anthropic-api-key",
+  "openai-api-key",
+  "x-openai-api-key",
   "private-token",
   "x-gitlab-token",
   "x-session-id",
@@ -875,7 +930,7 @@ var INLINE_DETECTORS = [
   {
     name: "pem-private-key",
     category: "private-key",
-    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+    regex: /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g
   },
   {
     name: "jwt",
@@ -890,7 +945,7 @@ var INLINE_DETECTORS = [
   {
     name: "openai-key",
     category: "api-key",
-    regex: /\bsk-(?:proj|svcacct|live|test)-[A-Za-z0-9_-]{16,}\b/g
+    regex: /\bsk-(?:(?:proj|svcacct|live|test)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|[A-Za-z0-9]{32,64})\b/g
   },
   {
     name: "github-token",
@@ -930,7 +985,7 @@ var INLINE_DETECTORS = [
 ];
 var HOME_PATH_RE = /(?:\b[A-Za-z]:\\Users\\|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/"'\s`,;:\])}]|$)/g;
 var OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
-var PRIVATE_IPV4_BODY = `(?:10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})`;
+var PRIVATE_IPV4_BODY = `(?:127\\.${OCTET}\\.${OCTET}\\.${OCTET}|10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})`;
 var PRIVATE_IPV4_RE = new RegExp(`\\b${PRIVATE_IPV4_BODY}\\b`, "g");
 var PRIVATE_IPV4_EXACT_RE = new RegExp(`^${PRIVATE_IPV4_BODY}$`);
 var PRIVATE_IPV6_ULA_RE = /\[\s*::1\s*\]|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?\b|(?:^|(?<=[^0-9a-f:]))::1(?=$|[^0-9a-f:])/gi;
@@ -949,29 +1004,21 @@ function isPrivateOrLoopbackIpv6(rawInner) {
   return false;
 }
 function isLikelyBasicAuthToken(token) {
-  const normalized = token.replace(/-/g, "+").replace(/_/g, "/");
-  if (!/^[A-Za-z0-9+/]+=*$/.test(normalized))
+  const decoded = tryDecodeBase64Utf8(token);
+  if (!decoded || !decoded.text.includes(":"))
     return false;
-  const padded = normalized.length % 4 === 0 ? normalized : normalized + "=".repeat(4 - normalized.length % 4);
-  try {
-    const decoded = Buffer.from(padded, "base64").toString("utf8");
-    if (!decoded.includes(":"))
+  for (let i = 0; i < decoded.text.length; i++) {
+    const code = decoded.text.charCodeAt(i);
+    if (code < 32 || code === 127 || code === 65533)
       return false;
-    for (let i = 0; i < decoded.length; i++) {
-      const code = decoded.charCodeAt(i);
-      if (code < 32 || code === 127 || code === 65533)
-        return false;
-    }
-    return true;
-  } catch {
-    return false;
   }
+  return true;
 }
 var PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)\b/gi;
 var PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)$/i;
 var EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b/g;
 var EMBEDDED_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
-var PERCENT_SPAN_RE = /[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
+var PERCENT_SPAN_RE = /(?:^|(?<=[\s"'<>]))[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
 var FNV_OFFSET_64 = 0xcbf29ce484222325n;
 var FNV_PRIME_642 = 0x100000001b3n;
 var MASK_642 = 0xffffffffffffffffn;
@@ -1140,6 +1187,8 @@ function redactHarWithReport(har, options) {
       });
     }
     for (const det of INLINE_DETECTORS) {
+      if (det.name === "pem-private-key" && !current.includes("-----END "))
+        continue;
       det.regex.lastIndex = 0;
       current = current.replace(det.regex, (match, group1) => {
         if ((det.name === "bearer-inline" || det.name === "basic-inline") && group1) {
@@ -1237,7 +1286,9 @@ function redactHarWithReport(har, options) {
     }
     scrubCookieArray(entry.request.cookies, entryIdx, "request.cookies", originalUrl, maskValue, record);
     scrubCookieArray(entry.response.cookies, entryIdx, "response.cookies", originalUrl, maskValue, record);
-    scrubHeaderArray(entry.request.headers, sensitiveHeaders, entryIdx, "request.headers", originalUrl, maskValue, scrubText, record);
+    scrubHeaderArray(entry.request.headers, sensitiveHeaders, entryIdx, "request.headers", originalUrl, maskValue, scrubText, record, (rawPath, hdrName) => scrubRequestUrl(rawPath, sensitiveParams, maskValue, (v, loc) => scrubText(v, entryIdx, `request.headers[${hdrName}].${loc}`, originalUrl), (parsed) => scrubUrlHostOpsec(parsed, entryIdx, `request.headers[${hdrName}].host`, originalUrl), (param, rawVal) => {
+      record("query-secret", entryIdx, `request.headers[${hdrName}]?${param}`, originalUrl, `h2-path:${param}`, rawVal);
+    }));
     scrubHeaderArray(entry.response.headers, sensitiveHeaders, entryIdx, "response.headers", originalUrl, maskValue, scrubText, record);
     if (entry.response.redirectURL) {
       entry.response.redirectURL = scrubRequestUrl(entry.response.redirectURL, sensitiveParams, maskValue, (v, loc) => scrubText(v, entryIdx, `response.redirectURL.${loc}`, originalUrl), (parsed) => scrubUrlHostOpsec(parsed, entryIdx, "response.redirectURL.host", originalUrl), (param, rawVal) => {
@@ -1338,11 +1389,15 @@ function scrubCookieArray(cookies, entryIdx, locPrefix, url, maskValue, record) 
     }
   }
 }
-function scrubHeaderArray(headers, sensitiveHeaders, entryIdx, locPrefix, url, maskValue, scrubText, record) {
+function scrubHeaderArray(headers, sensitiveHeaders, entryIdx, locPrefix, url, maskValue, scrubText, record, scrubPathPseudoHeader) {
   for (const h of headers) {
     const lower = h.name.toLowerCase();
     if (!h.value)
       continue;
+    if (lower === ":path" && scrubPathPseudoHeader) {
+      h.value = scrubPathPseudoHeader(h.value, h.name);
+      continue;
+    }
     if (lower === "cookie") {
       h.value = h.value.split(";").map((pair) => {
         const eq = pair.indexOf("=");
@@ -2832,8 +2887,8 @@ Usage:
   vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit] [-o report.out]
 `;
 var VALID_REVISIONS = /* @__PURE__ */ new Set(["2025-11-25", "2026-07-28"]);
-var VALID_FORMATS = /* @__PURE__ */ new Set(["text", "json", "sarif", "junit"]);
-var VALUE_FLAGS = /* @__PURE__ */ new Set(["--url", "--stdio", "--auth-header", "--revisions", "--har", "--format", "-o", "--output"]);
+var VALID_FORMATS = /* @__PURE__ */ new Set(["text", "json", "sarif", "junit", "markdown"]);
+var VALUE_FLAGS = /* @__PURE__ */ new Set(["--url", "--stdio", "--auth-header", "--revisions", "--har", "--badge", "--format", "-o", "--output"]);
 function splitCommandLine(cmdLine) {
   const args = [];
   let current = "";
@@ -2963,6 +3018,14 @@ async function runCli(rawArgv) {
       revisions,
       recordHar: target.kind === "http"
     });
+    const badgeOut = flags.get("--badge");
+    if (badgeOut) {
+      await mkdir(dirname(badgeOut), { recursive: true });
+      await writeFile(badgeOut, renderConformanceBadgeSvg(report), "utf8");
+    }
+    if (process.env["GITHUB_STEP_SUMMARY"]) {
+      await writeFile(process.env["GITHUB_STEP_SUMMARY"], formatConformanceMarkdownReport(report), { encoding: "utf8", flag: "a" });
+    }
     if (harOut && report.sanitizedHar) {
       await mkdir(dirname(harOut), { recursive: true });
       await writeFile(harOut, JSON.stringify(report.sanitizedHar, null, 2) + "\n", "utf8");
@@ -2974,6 +3037,8 @@ async function runCli(rawArgv) {
       rendered = JSON.stringify(conformanceReportToSarif(report), null, 2) + "\n";
     } else if (format === "junit") {
       rendered = serializeJUnit(conformanceReportToJUnit(report));
+    } else if (format === "markdown") {
+      rendered = formatConformanceMarkdownReport(report);
     } else {
       const lines = [`MCP Conformance Target: ${report.targetDescription} (${report.passed ? "PASSED" : "FAILED"})`];
       for (const rev of report.revisions) {
