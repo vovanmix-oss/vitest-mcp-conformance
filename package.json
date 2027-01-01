@@ -1,6 +1,6 @@
 {
   "name": "vitest-mcp-conformance",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Dual-revision (2025-11-25 stateful & 2026-07-28 stateless) Model Context Protocol wire-conformance runner, OAuth 2.1 DCR/PKCE mock server, sanitized HAR recorder, and Vitest matcher plugin.",
   "license": "MIT",
   "author": "vovanmix",

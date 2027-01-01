@@ -4,6 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { serializeJUnit } from 'ci-report-kit';
+import { formatConformanceMarkdownReport, renderConformanceBadgeSvg } from './badge.js';
 import { conformanceReportToJUnit, conformanceReportToSarif, runMcpConformance } from './conformance.js';
 import type { McpProtocolRevision, McpTransportTarget } from './types.js';
 
@@ -15,8 +16,8 @@ Usage:
 `;
 
 const VALID_REVISIONS = new Set<string>(['2025-11-25', '2026-07-28']);
-const VALID_FORMATS = new Set<string>(['text', 'json', 'sarif', 'junit']);
-const VALUE_FLAGS = new Set(['--url', '--stdio', '--auth-header', '--revisions', '--har', '--format', '-o', '--output']);
+const VALID_FORMATS = new Set<string>(['text', 'json', 'sarif', 'junit', 'markdown']);
+const VALUE_FLAGS = new Set(['--url', '--stdio', '--auth-header', '--revisions', '--har', '--badge', '--format', '-o', '--output']);
 
 export function splitCommandLine(cmdLine: string): string[] {
   const args: string[] = [];
@@ -160,6 +161,14 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       recordHar: target.kind === 'http',
     });
 
+    const badgeOut = flags.get('--badge');
+    if (badgeOut) {
+      await mkdir(dirname(badgeOut), { recursive: true });
+      await writeFile(badgeOut, renderConformanceBadgeSvg(report), 'utf8');
+    }
+    if (process.env['GITHUB_STEP_SUMMARY']) {
+      await writeFile(process.env['GITHUB_STEP_SUMMARY'], formatConformanceMarkdownReport(report), { encoding: 'utf8', flag: 'a' });
+    }
     if (harOut && report.sanitizedHar) {
       await mkdir(dirname(harOut), { recursive: true });
       await writeFile(harOut, JSON.stringify(report.sanitizedHar, null, 2) + '\n', 'utf8');
@@ -172,6 +181,8 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       rendered = JSON.stringify(conformanceReportToSarif(report), null, 2) + '\n';
     } else if (format === 'junit') {
       rendered = serializeJUnit(conformanceReportToJUnit(report));
+    } else if (format === 'markdown') {
+      rendered = formatConformanceMarkdownReport(report);
     } else {
       const lines: string[] = [`MCP Conformance Target: ${report.targetDescription} (${report.passed ? 'PASSED' : 'FAILED'})`];
       for (const rev of report.revisions) {
