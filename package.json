@@ -25,7 +25,8 @@
     "action.yml",
     "README.md",
     "LICENSE",
-    "action"
+    "action",
+    "llms.txt"
   ],
   "engines": {
     "node": ">=20.0.0"

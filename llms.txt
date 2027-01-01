@@ -1,0 +1,15 @@
+# vitest-mcp-conformance
+
+Model Context Protocol (MCP) wire-conformance test suite and CLI runner for Streamable HTTP and stdio servers (2025-11-25 default, opt-in 2026-07-28).
+
+## Install
+`npm install -D vitest-mcp-conformance`
+
+## CLI
+- `vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header "Bearer ..."] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--har trace.har] [--badge badge.svg] [-o report.out]`
+- `vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [-o report.out]`
+
+## Exit Codes
+- `0`: All required MCP wire-conformance checks passed.
+- `1`: One or more conformance checks failed.
+- `2`: Usage or transport connection error.
