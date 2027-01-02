@@ -1,7 +1,7 @@
 import { SarifBuilder, sarifToJUnit, type JUnitTestSuites, type SarifLog } from 'ci-report-kit';
 import type { Har } from 'har-kit';
 import { mergeHarList, normalizeTranscript } from './snapshot.js';
-import { createTransportSession, encodeMcpHttpHeaderValue } from './transports.js';
+import { createTransportSession, encodeMcpHttpHeaderValue, TransportConnectionError } from './transports.js';
 import type {
   ConformanceCheckResult,
   ConformanceOptions,
@@ -12,14 +12,12 @@ import type {
   McpTransportTarget,
   TranscriptStep,
 } from './types.js';
+import { PACKAGE_VERSION } from './version.js';
 
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const SUPPORTED_STATEFUL_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
+const MAX_PAGINATION_PAGES = 50;
 
-/**
- * Extracts `x-mcp-header` parameter mappings from a 2026-07-28 tool `inputSchema`
- * and validates SEP-2243 constraints (non-empty RFC 9110 tchar token, case-insensitive uniqueness,
- * primitive `string`/`integer`/`boolean` type only, reachable strictly via `properties` chain).
- */
 function extractAndValidateMcpHeaderMappings(
   toolName: string,
   inputSchema: Record<string, unknown>,
@@ -45,7 +43,19 @@ function extractAndValidateMcpHeaderMappings(
   };
 
   const walkPropertiesChain = (schemaNode: Record<string, unknown>, propPath: string[]): void => {
-    for (const forbidden of ['items', 'prefixItems', 'oneOf', 'anyOf', 'allOf', 'not', 'if', 'then', 'else', '$defs', 'definitions']) {
+    for (const forbidden of [
+      'items',
+      'prefixItems',
+      'oneOf',
+      'anyOf',
+      'allOf',
+      'not',
+      'if',
+      'then',
+      'else',
+      '$defs',
+      'definitions',
+    ]) {
       if (schemaNode[forbidden] !== undefined) {
         checkDisallowedSubtree(schemaNode[forbidden], `${propPath.join('.') || '<root>'}.${forbidden}`);
       }
@@ -141,10 +151,6 @@ function assertModernResultEnvelope(
   }
 }
 
-/**
- * Executes the Model Context Protocol wire-conformance suite (`2025-11-25` stateful by default,
- * with opt-in `2026-07-28` stateless verification) against a handler, In-Memory transport, HTTP/SSE, or Stdio server.
- */
 export async function runMcpConformance(
   target: McpTransportTarget,
   options: ConformanceOptions = {},
@@ -157,6 +163,7 @@ export async function runMcpConformance(
   const rawTranscript: TranscriptStep[] = [];
   const revisionReports: ConformanceRevisionReport[] = [];
   const collectedHars: Har[] = [];
+  let fatalTransportError: string | undefined;
 
   for (const revision of revisions) {
     const checks: ConformanceCheckResult[] = [];
@@ -177,6 +184,9 @@ export async function runMcpConformance(
       } catch (err) {
         const durationMs = Number((performance.now() - t0).toFixed(2));
         const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof TransportConnectionError && !fatalTransportError) {
+          fatalTransportError = msg;
+        }
         const isExpected = expectedFailures.has(id) || expectedFailures.has(fullKey);
         checks.push({
           id,
@@ -190,28 +200,31 @@ export async function runMcpConformance(
     };
 
     try {
-      // MCP-001: Lifecycle negotiation (2025-11-25 initialize handshake vs 2026-07-28 stateless server/discover)
       await runCheck('MCP-001', `Lifecycle & discovery (${revision})`, async () => {
         if (revision === '2025-11-25') {
           const { requestId, response: initResp } = await session.sendRequestDetailed('initialize', {
             protocolVersion: '2025-11-25',
             capabilities: {},
-            clientInfo: { name: 'vitest-mcp-conformance', version: '0.1.1' },
+            clientInfo: { name: 'vitest-mcp-conformance', version: PACKAGE_VERSION },
           });
           assertValidJsonRpcEnvelope(initResp, requestId);
           if (initResp.error) {
             throw new Error(`initialize returned JSON-RPC error ${initResp.error.code}: ${initResp.error.message}`);
           }
           const res = asObj(initResp.result, 'initialize.result');
-          if (typeof res['protocolVersion'] !== 'string') {
-            throw new Error('initialize.result.protocolVersion must be a string');
+          if (typeof res['protocolVersion'] !== 'string' || !SUPPORTED_STATEFUL_VERSIONS.has(res['protocolVersion'])) {
+            throw new Error(
+              `initialize.result.protocolVersion must be a valid MCP protocol version (received ${JSON.stringify(res['protocolVersion'])})`,
+            );
+          }
+          if (!isObj(res['capabilities'])) {
+            throw new Error('initialize.result.capabilities must be an object');
           }
           if (!isObj(res['serverInfo']) || typeof res['serverInfo']['name'] !== 'string') {
             throw new Error('initialize.result.serverInfo.name must be a string');
           }
-          serverCapabilities = isObj(res['capabilities']) ? res['capabilities'] : {};
+          serverCapabilities = res['capabilities'];
         } else {
-          // Official MCP 2026-07-28 stateless discovery: server/discover (ping & initialize were removed in SEP-2575)
           const { requestId, response: discResp, httpHeaders } = await session.sendRequestDetailed(
             'server/discover',
             {},
@@ -232,28 +245,23 @@ export async function runMcpConformance(
           if (!Array.isArray(res['supportedVersions']) || !res['supportedVersions'].includes('2026-07-28')) {
             throw new Error('server/discover.result.supportedVersions must be an array containing "2026-07-28"');
           }
-          serverCapabilities = isObj(res['capabilities']) ? res['capabilities'] : {};
+          if (!isObj(res['capabilities'])) {
+            throw new Error('server/discover.result.capabilities must be an object');
+          }
+          serverCapabilities = res['capabilities'];
         }
       });
 
-      // MCP-002: Notification handling invariant
       await runCheck('MCP-002', 'JSON-RPC notification response invariant', async () => {
         if (revision === '2025-11-25') {
           const res = await session.sendNotification('notifications/initialized', {});
-          if (
-            res.httpStatus !== undefined &&
-            res.httpStatus !== 200 &&
-            res.httpStatus !== 202 &&
-            res.httpStatus !== 204
-          ) {
+          if (res.httpStatus !== undefined && res.httpStatus !== 202 && res.httpStatus !== 204) {
             throw new Error(`Expected HTTP 202/204 for JSON-RPC notification, got HTTP ${res.httpStatus}`);
           }
           if (res.body !== null && res.body !== undefined) {
             throw new Error('Server returned a JSON-RPC response payload to a notification lacking an id');
           }
         } else {
-          // MCP 2026-07-28 defines notifications/cancelled on stdio; on Streamable HTTP a server MUST return either
-          // 202 Accepted (empty body) or an HTTP 4xx error (with empty body or id-less JSON-RPC error), never a result or id.
           const res = await session.sendNotification('notifications/cancelled', {
             requestId: 'noop-0',
             reason: 'conformance-probe',
@@ -281,7 +289,6 @@ export async function runMcpConformance(
         }
       });
 
-      // MCP-003: Liveness & strict JSON-RPC 2.0 id correlation
       await runCheck(
         'MCP-003',
         revision === '2025-11-25'
@@ -298,7 +305,6 @@ export async function runMcpConformance(
               throw new Error('ping result must be a JSON object {}');
             }
           } else {
-            // ping is removed in 2026-07-28; verify stateless correlation with a second independent server/discover call
             const { requestId, response: resp } = await session.sendRequestDetailed('server/discover', {});
             assertValidJsonRpcEnvelope(resp, requestId);
             if (resp.error) {
@@ -310,7 +316,6 @@ export async function runMcpConformance(
         },
       );
 
-      // MCP-004: Unknown method error code (-32601, plus HTTP 404 on 2026-07-28 Streamable HTTP)
       await runCheck(
         'MCP-004',
         revision === '2026-07-28' && target.kind === 'http'
@@ -335,52 +340,76 @@ export async function runMcpConformance(
         },
       );
 
-      // MCP-005: tools/list schema conformance
       let discoveredToolsCount = 0;
       await runCheck('MCP-005', 'tools/list schema & envelope conformance', async () => {
-        const { requestId, response: resp, httpStatus } = await session.sendRequestDetailed('tools/list', {});
-        if (
-          revision === '2026-07-28' &&
-          !serverCapabilities['tools'] &&
-          resp?.error?.code === -32601 &&
-          (target.kind !== 'http' || httpStatus === 404)
-        ) {
-          return;
-        }
-        assertValidJsonRpcEnvelope(resp, requestId);
-        if (resp.error) {
-          if (resp.error.code === -32601 && !serverCapabilities['tools']) {
+        let cursor: string | undefined;
+        const seenCursors = new Set<string>();
+        let page = 0;
+
+        while (true) {
+          page += 1;
+          if (page > MAX_PAGINATION_PAGES) {
+            throw new Error(`tools/list pagination exceeded ${MAX_PAGINATION_PAGES} pages without terminating`);
+          }
+          const params: Record<string, unknown> = cursor !== undefined ? { cursor } : {};
+          const { requestId, response: resp, httpStatus } = await session.sendRequestDetailed('tools/list', params);
+          if (
+            page === 1 &&
+            revision === '2026-07-28' &&
+            !serverCapabilities['tools'] &&
+            resp?.error?.code === -32601 &&
+            (target.kind !== 'http' || httpStatus === 404)
+          ) {
             return;
           }
-          throw new Error(`tools/list failed: ${resp.error.code} ${resp.error.message}`);
-        }
-        const res = asObj(resp.result, 'tools/list.result');
-        if (revision === '2026-07-28') {
-          assertModernResultEnvelope(res, 'tools/list.result', true);
-        }
-        if (!Array.isArray(res['tools'])) {
-          throw new Error('tools/list.result.tools must be an array');
-        }
-        discoveredToolsCount = res['tools'].length;
-        for (const [idx, t] of res['tools'].entries()) {
-          const toolObj = asObj(t, `tools[${idx}]`);
-          if (typeof toolObj['name'] !== 'string' || toolObj['name'].trim().length === 0) {
-            throw new Error(`tools[${idx}].name must be a non-empty string`);
+          assertValidJsonRpcEnvelope(resp, requestId);
+          if (resp.error) {
+            if (page === 1 && resp.error.code === -32601 && !serverCapabilities['tools']) {
+              return;
+            }
+            throw new Error(`tools/list failed: ${resp.error.code} ${resp.error.message}`);
           }
-          const schema = asObj(toolObj['inputSchema'], `tools[${idx}].inputSchema`);
-          if (schema['type'] !== 'object') {
-            throw new Error(`tools[${idx}] ("${toolObj['name']}") inputSchema.type must be "object"`);
-          }
+          const res = asObj(resp.result, 'tools/list.result');
           if (revision === '2026-07-28') {
-            const mappings = extractAndValidateMcpHeaderMappings(toolObj['name'], schema);
-            if (mappings.length > 0) {
-              toolHeaderMappings.set(toolObj['name'], mappings);
+            assertModernResultEnvelope(res, 'tools/list.result', true);
+          }
+          if (!Array.isArray(res['tools'])) {
+            throw new Error('tools/list.result.tools must be an array');
+          }
+          for (const [idx, t] of res['tools'].entries()) {
+            const globalIdx = discoveredToolsCount + idx;
+            const toolObj = asObj(t, `tools[${globalIdx}]`);
+            if (typeof toolObj['name'] !== 'string' || toolObj['name'].trim().length === 0) {
+              throw new Error(`tools[${globalIdx}].name must be a non-empty string`);
+            }
+            const schema = asObj(toolObj['inputSchema'], `tools[${globalIdx}].inputSchema`);
+            if (schema['type'] !== 'object') {
+              throw new Error(`tools[${globalIdx}] ("${toolObj['name']}") inputSchema.type must be "object"`);
+            }
+            if (revision === '2026-07-28') {
+              const mappings = extractAndValidateMcpHeaderMappings(toolObj['name'], schema);
+              if (mappings.length > 0) {
+                toolHeaderMappings.set(toolObj['name'], mappings);
+              }
             }
           }
+          discoveredToolsCount += res['tools'].length;
+
+          const nextCursor = res['nextCursor'];
+          if (nextCursor === undefined || nextCursor === null) {
+            break;
+          }
+          if (typeof nextCursor !== 'string' || nextCursor.length === 0) {
+            throw new Error('tools/list.result.nextCursor must be a non-empty string when present');
+          }
+          if (seenCursors.has(nextCursor)) {
+            throw new Error(`tools/list pagination cycle detected on nextCursor "${nextCursor}"`);
+          }
+          seenCursors.add(nextCursor);
+          cursor = nextCursor;
         }
       });
 
-      // MCP-006: Unknown tools/call structured error handling
       if (discoveredToolsCount > 0 || serverCapabilities['tools'] !== undefined) {
         await runCheck('MCP-006', 'tools/call unknown-tool error safety', async () => {
           const { requestId, response: resp } = await session.sendRequestDetailed('tools/call', {
@@ -406,7 +435,6 @@ export async function runMcpConformance(
         });
       }
 
-      // MCP-007: Sample tool invocations (with x-mcp-header parameter header mirroring on 2026-07-28)
       for (const sample of options.sampleToolCalls ?? []) {
         await runCheck(`MCP-007:${sample.name}`, `Sample tools/call "${sample.name}" content blocks`, async () => {
           const paramHeaders =
@@ -484,13 +512,14 @@ export async function runMcpConformance(
     revisions: revisionReports,
     normalizedTranscript: normalizeTranscript(rawTranscript),
     ...(mergedHar ? { sanitizedHar: mergedHar } : {}),
+    ...(fatalTransportError ? { fatalTransportError } : {}),
   };
 }
 
 export function conformanceReportToSarif(report: ConformanceSuiteReport): SarifLog {
   const builder = new SarifBuilder({
     toolName: 'vitest-mcp-conformance',
-    toolVersion: '0.1.1',
+    toolVersion: PACKAGE_VERSION,
     informationUri: 'https://github.com/vovanmix-oss/vitest-mcp-conformance',
   });
 

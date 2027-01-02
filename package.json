@@ -33,10 +33,11 @@
   },
   "sideEffects": false,
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && esbuild src/cli.ts --bundle --platform=node --format=esm --target=node20 --outfile=action/cli.mjs",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "verify:real": "node scripts/verify-real-corpus.mjs"
   },
@@ -65,9 +66,14 @@
     "har-kit": "^0.1.1"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
     "@types/node": "^22.13.10",
+    "@vitest/coverage-v8": "^5.1.2",
+    "esbuild": "^0.28.0",
+    "fast-check": "^3.23.2",
     "typescript": "^5.8.2",
-    "vitest": "^3.0.8"
+    "vitest": "^5.1.2",
+    "zod": "^3.24.2"
   },
   "peerDependencies": {
     "vitest": ">=1.0.0"

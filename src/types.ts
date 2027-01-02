@@ -28,10 +28,6 @@ export interface JsonRpcResponse {
   error?: JsonRpcErrorObject;
 }
 
-/**
- * Duck-typed MCP JSON-RPC `Transport` contract compatible with `@modelcontextprotocol/sdk`
- * `InMemoryTransport` (`InMemoryTransport.createLinkedPair()`) without requiring a runtime SDK dependency.
- */
 export interface McpJsonRpcTransportLike {
   start?: () => Promise<void>;
   send: (message: JsonRpcRequest | JsonRpcNotification) => Promise<void>;
@@ -79,11 +75,6 @@ export interface SampleToolCall {
 }
 
 export interface ConformanceOptions {
-  /**
-   * Protocol revisions to verify. Defaults to `['2025-11-25']` so standard
-   * `@modelcontextprotocol/sdk` servers pass out of the box; pass
-   * `['2025-11-25', '2026-07-28']` or `['2026-07-28']` to exercise stateless `2026-07-28`.
-   */
   revisions?: McpProtocolRevision[];
   sampleToolCalls?: SampleToolCall[];
   expectedFailures?: string[];
@@ -118,4 +109,5 @@ export interface ConformanceSuiteReport {
   revisions: ConformanceRevisionReport[];
   normalizedTranscript: TranscriptStep[];
   sanitizedHar?: Har;
+  fatalTransportError?: string;
 }

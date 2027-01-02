@@ -231,7 +231,10 @@ var SarifBuilder = class {
       tool: {
         driver: {
           name: this.opts.toolName,
-          ...this.opts.toolVersion ? { version: this.opts.toolVersion, semanticVersion: this.opts.toolVersion } : {},
+          ...this.opts.toolVersion ? {
+            version: this.opts.toolVersion,
+            .../^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(this.opts.toolVersion) ? { semanticVersion: this.opts.toolVersion } : {}
+          } : {},
           ...this.opts.informationUri ? { informationUri: this.opts.informationUri } : {},
           ...this.opts.organization ? { organization: this.opts.organization } : {},
           ...rules.length > 0 ? { rules } : {}
@@ -264,6 +267,13 @@ var SarifBuilder = class {
     };
   }
 };
+function resolveEffectiveResultLevel(res, run, rulesById) {
+  if (res.level !== void 0)
+    return res.level;
+  const indexedRule = res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex] : void 0;
+  const rule = indexedRule ?? (res.ruleId ? rulesById ? rulesById.get(res.ruleId) : run.tool.driver.rules?.find((r) => r.id === res.ruleId) : void 0);
+  return rule?.defaultConfiguration?.level ?? "warning";
+}
 
 // node_modules/ci-report-kit/dist/junit.js
 var JUnitBuilder = class {
@@ -451,17 +461,18 @@ function sarifToJUnit(log, options) {
   const builder = new JUnitBuilder("SARIF Static Analysis");
   for (const run of log.runs) {
     const toolName = run.tool.driver.name;
+    const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     const cases = [];
     const triggeredRules = /* @__PURE__ */ new Set();
     for (const res of run.results) {
       const effectiveRuleId = res.ruleId ?? (res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex]?.id : void 0) ?? "unknown-rule";
       triggeredRules.add(effectiveRuleId);
       const loc = res.locations?.[0]?.physicalLocation;
-      const uri = loc?.artifactLocation.uri;
+      const uri = loc?.artifactLocation?.uri;
       const line = loc?.region?.startLine;
       const col = loc?.region?.startColumn;
       const locLabel = uri ? `${uri}${line ? `:${line}` : ""}${col ? `:${col}` : ""}` : "global";
-      const level = res.level ?? "warning";
+      const level = resolveEffectiveResultLevel(res, run, rulesById);
       const isSuppressed = Boolean(res.suppressions && res.suppressions.length > 0);
       if (isSuppressed) {
         cases.push({
@@ -479,7 +490,7 @@ function sarifToJUnit(log, options) {
           `Rule: ${effectiveRuleId}`,
           `Severity: ${level}`,
           `Location: ${locLabel}`,
-          `Message: ${res.message.text}`
+          `Message: ${res.message?.text ?? res.message?.id ?? ""}`
         ];
         if (loc?.region?.snippet?.text) {
           detailsLines.push(`Snippet: ${loc.region.snippet.text}`);
@@ -491,7 +502,7 @@ function sarifToJUnit(log, options) {
           ...line !== void 0 ? { line } : {},
           failures: [
             {
-              message: res.message.text,
+              message: res.message?.text ?? res.message?.id ?? "",
               type: `${level}:${effectiveRuleId}`,
               details: detailsLines.join("\n")
             }
@@ -525,14 +536,22 @@ function sarifToJUnit(log, options) {
 }
 
 // src/badge.ts
+function escapeXml(raw) {
+  return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function escapeMdCell(raw) {
+  return raw.replace(/\r?\n+/g, " ").replace(/\|/g, "\\|").replace(/`/g, "\\`");
+}
 function renderConformanceBadgeSvg(report) {
   const revLabel = report.revisions.map((r) => r.revision).join(" + ") || "2025-11-25";
-  const left = `MCP ${revLabel}`;
-  const right = report.passed ? "conformance passing" : "conformance failing";
+  const leftRaw = `MCP ${revLabel}`;
+  const rightRaw = report.passed ? "conformance passing" : "conformance failing";
   const color = report.passed ? "#0f766e" : "#b91c1c";
-  const leftWidth = Math.max(96, left.length * 7 + 16);
-  const rightWidth = Math.max(126, right.length * 6.8 + 16);
+  const leftWidth = Math.max(96, leftRaw.length * 7 + 16);
+  const rightWidth = Math.max(126, rightRaw.length * 6.8 + 16);
   const totalWidth = Math.round(leftWidth + rightWidth);
+  const left = escapeXml(leftRaw);
+  const right = escapeXml(rightRaw);
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="20" role="img" aria-label="${left}: ${right}">
   <title>${left}: ${right}</title>
   <clipPath id="r"><rect width="${totalWidth}" height="20" rx="3" fill="#fff"/></clipPath>
@@ -548,18 +567,21 @@ function renderConformanceBadgeSvg(report) {
 `;
 }
 function formatConformanceMarkdownReport(report) {
+  const safeTarget = report.targetDescription.replace(/\r?\n+/g, " ").replace(/`/g, "'");
   const lines = [
     "<!-- vovanmix-oss:vitest-mcp-conformance -->",
     `### MCP Wire Conformance (${report.passed ? "PASSED" : "FAILED"})`,
     "",
-    `Target: \`${report.targetDescription}\``,
+    `Target: \`${safeTarget}\``,
     "",
     "| Revision | Check ID | Check | Status | Latency |",
     "| :--- | :--- | :--- | :--- | ---: |"
   ];
   for (const rev of report.revisions) {
     for (const c of rev.checks) {
-      lines.push(`| \`${rev.revision}\` | \`${c.id}\` | ${c.title} | **${c.status}** | ${c.durationMs}ms |`);
+      lines.push(
+        `| \`${escapeMdCell(rev.revision)}\` | \`${escapeMdCell(c.id)}\` | ${escapeMdCell(c.title)} | **${c.status}** | ${c.durationMs}ms |`
+      );
     }
   }
   return lines.join("\n") + "\n";
@@ -856,6 +878,9 @@ var DEFAULT_SENSITIVE_HEADERS = /* @__PURE__ */ new Set([
   "apikey",
   "x-goog-api-key",
   "x-anthropic-api-key",
+  "anthropic-api-key",
+  "openai-api-key",
+  "x-openai-api-key",
   "private-token",
   "x-gitlab-token",
   "x-session-id",
@@ -916,7 +941,7 @@ var INLINE_DETECTORS = [
   {
     name: "pem-private-key",
     category: "private-key",
-    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+    regex: /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g
   },
   {
     name: "jwt",
@@ -931,7 +956,7 @@ var INLINE_DETECTORS = [
   {
     name: "openai-key",
     category: "api-key",
-    regex: /\bsk-(?:proj|svcacct|live|test)-[A-Za-z0-9_-]{16,}\b/g
+    regex: /\bsk-(?:(?:proj|svcacct|live|test)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|[A-Za-z0-9]{32,64})\b/g
   },
   {
     name: "github-token",
@@ -971,7 +996,7 @@ var INLINE_DETECTORS = [
 ];
 var HOME_PATH_RE = /(?:\b[A-Za-z]:\\Users\\|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/"'\s`,;:\])}]|$)/g;
 var OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
-var PRIVATE_IPV4_BODY = `(?:10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})`;
+var PRIVATE_IPV4_BODY = `(?:127\\.${OCTET}\\.${OCTET}\\.${OCTET}|10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})`;
 var PRIVATE_IPV4_RE = new RegExp(`\\b${PRIVATE_IPV4_BODY}\\b`, "g");
 var PRIVATE_IPV4_EXACT_RE = new RegExp(`^${PRIVATE_IPV4_BODY}$`);
 var PRIVATE_IPV6_ULA_RE = /\[\s*::1\s*\]|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?\b|(?:^|(?<=[^0-9a-f:]))::1(?=$|[^0-9a-f:])/gi;
@@ -990,29 +1015,21 @@ function isPrivateOrLoopbackIpv6(rawInner) {
   return false;
 }
 function isLikelyBasicAuthToken(token) {
-  const normalized = token.replace(/-/g, "+").replace(/_/g, "/");
-  if (!/^[A-Za-z0-9+/]+=*$/.test(normalized))
+  const decoded = tryDecodeBase64Utf8(token);
+  if (!decoded || !decoded.text.includes(":"))
     return false;
-  const padded = normalized.length % 4 === 0 ? normalized : normalized + "=".repeat(4 - normalized.length % 4);
-  try {
-    const decoded = Buffer.from(padded, "base64").toString("utf8");
-    if (!decoded.includes(":"))
+  for (let i = 0; i < decoded.text.length; i++) {
+    const code = decoded.text.charCodeAt(i);
+    if (code < 32 || code === 127 || code === 65533)
       return false;
-    for (let i = 0; i < decoded.length; i++) {
-      const code = decoded.charCodeAt(i);
-      if (code < 32 || code === 127 || code === 65533)
-        return false;
-    }
-    return true;
-  } catch {
-    return false;
   }
+  return true;
 }
 var PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)\b/gi;
 var PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)$/i;
 var EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b/g;
 var EMBEDDED_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
-var PERCENT_SPAN_RE = /[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
+var PERCENT_SPAN_RE = /(?:^|(?<=[\s"'<>]))[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
 var FNV_OFFSET_64 = 0xcbf29ce484222325n;
 var FNV_PRIME_642 = 0x100000001b3n;
 var MASK_642 = 0xffffffffffffffffn;
@@ -1181,6 +1198,8 @@ function redactHarWithReport(har, options) {
       });
     }
     for (const det of INLINE_DETECTORS) {
+      if (det.name === "pem-private-key" && !current.includes("-----END "))
+        continue;
       det.regex.lastIndex = 0;
       current = current.replace(det.regex, (match, group1) => {
         if ((det.name === "bearer-inline" || det.name === "basic-inline") && group1) {
@@ -1278,7 +1297,9 @@ function redactHarWithReport(har, options) {
     }
     scrubCookieArray(entry.request.cookies, entryIdx, "request.cookies", originalUrl, maskValue, record);
     scrubCookieArray(entry.response.cookies, entryIdx, "response.cookies", originalUrl, maskValue, record);
-    scrubHeaderArray(entry.request.headers, sensitiveHeaders, entryIdx, "request.headers", originalUrl, maskValue, scrubText, record);
+    scrubHeaderArray(entry.request.headers, sensitiveHeaders, entryIdx, "request.headers", originalUrl, maskValue, scrubText, record, (rawPath, hdrName) => scrubRequestUrl(rawPath, sensitiveParams, maskValue, (v, loc) => scrubText(v, entryIdx, `request.headers[${hdrName}].${loc}`, originalUrl), (parsed) => scrubUrlHostOpsec(parsed, entryIdx, `request.headers[${hdrName}].host`, originalUrl), (param, rawVal) => {
+      record("query-secret", entryIdx, `request.headers[${hdrName}]?${param}`, originalUrl, `h2-path:${param}`, rawVal);
+    }));
     scrubHeaderArray(entry.response.headers, sensitiveHeaders, entryIdx, "response.headers", originalUrl, maskValue, scrubText, record);
     if (entry.response.redirectURL) {
       entry.response.redirectURL = scrubRequestUrl(entry.response.redirectURL, sensitiveParams, maskValue, (v, loc) => scrubText(v, entryIdx, `response.redirectURL.${loc}`, originalUrl), (parsed) => scrubUrlHostOpsec(parsed, entryIdx, "response.redirectURL.host", originalUrl), (param, rawVal) => {
@@ -1379,11 +1400,15 @@ function scrubCookieArray(cookies, entryIdx, locPrefix, url, maskValue, record) 
     }
   }
 }
-function scrubHeaderArray(headers, sensitiveHeaders, entryIdx, locPrefix, url, maskValue, scrubText, record) {
+function scrubHeaderArray(headers, sensitiveHeaders, entryIdx, locPrefix, url, maskValue, scrubText, record, scrubPathPseudoHeader) {
   for (const h of headers) {
     const lower = h.name.toLowerCase();
     if (!h.value)
       continue;
+    if (lower === ":path" && scrubPathPseudoHeader) {
+      h.value = scrubPathPseudoHeader(h.value, h.name);
+      continue;
+    }
     if (lower === "cookie") {
       h.value = h.value.split(";").map((pair) => {
         const eq = pair.indexOf("=");
@@ -1677,6 +1702,9 @@ function encodeBase64Utf8(text, urlSafe = false, padded = true) {
   return out;
 }
 
+// src/version.ts
+var PACKAGE_VERSION = "0.1.2";
+
 // src/snapshot.ts
 var UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 var ISO_TS_RE = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g;
@@ -1699,7 +1727,8 @@ function normalizeTranscript(steps) {
     if (Array.isArray(val)) return val.map(scrub);
     if (typeof val === "object" && val !== null) {
       const out = {};
-      for (const [k, v] of Object.entries(val)) {
+      const sortedEntries = Object.entries(val).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      for (const [k, v] of sortedEntries) {
         out[k] = scrub(v);
       }
       return out;
@@ -1716,7 +1745,7 @@ function mergeHarList(hars) {
   const merged = {
     log: {
       version: "1.2",
-      creator: { name: "vitest-mcp-conformance", version: "0.1.0" },
+      creator: { name: "vitest-mcp-conformance", version: PACKAGE_VERSION },
       entries: hars.flatMap((h) => h.log.entries)
     }
   };
@@ -1730,6 +1759,13 @@ function mergeHarList(hars) {
 // src/transports.ts
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+var TransportConnectionError = class extends Error {
+  isTransportError = true;
+  constructor(message, options) {
+    super(message, options);
+    this.name = "TransportConnectionError";
+  }
+};
 function encodeMcpHttpHeaderValue(value) {
   const hasLeadingOrTrailingSpace = value !== value.trim() || /^[\t ]|[\t ]$/.test(value);
   const matchesSentinel = value.startsWith("=?base64?") && value.endsWith("?=");
@@ -1811,7 +1847,7 @@ async function createTransportSession(target, revision, transcript, recordHar) {
           "io.modelcontextprotocol/protocolVersion": "2026-07-28",
           "io.modelcontextprotocol/clientInfo": {
             name: "vitest-mcp-conformance",
-            version: "0.1.1"
+            version: PACKAGE_VERSION
           },
           "io.modelcontextprotocol/clientCapabilities": {},
           ...existingMeta
@@ -2024,12 +2060,20 @@ async function createTransportSession(target, revision, transcript, recordHar) {
       };
       const startedIso = (/* @__PURE__ */ new Date()).toISOString();
       const t0 = performance.now();
-      const resp = await fetch(target.url, {
-        method: "POST",
-        headers: reqHeaders,
-        body: bodyText,
-        signal: AbortSignal.timeout(timeoutMs2)
-      });
+      let resp;
+      try {
+        resp = await fetch(target.url, {
+          method: "POST",
+          headers: reqHeaders,
+          body: bodyText,
+          signal: AbortSignal.timeout(timeoutMs2)
+        });
+      } catch (err) {
+        const causeMsg = err instanceof Error && err.cause instanceof Error ? `${err.message} (${err.cause.message})` : err instanceof Error ? err.message : String(err);
+        throw new TransportConnectionError(`Failed to connect to HTTP MCP endpoint "${target.url}": ${causeMsg}`, {
+          cause: err
+        });
+      }
       const ct = (resp.headers.get("content-type") ?? "").toLowerCase();
       const expectedRequestId = isRequest && "id" in payload ? payload.id : void 0;
       let rawText = "";
@@ -2049,8 +2093,11 @@ async function createTransportSession(target, revision, transcript, recordHar) {
             const obj = parseSseEventBlock(block);
             if (!obj || isServerInitiatedMessage(obj)) continue;
             if (Object.hasOwn(obj, "id")) {
-              matchedResponse = obj;
-              return true;
+              if (expectedRequestId === void 0 || obj["id"] === null || obj["id"] === expectedRequestId) {
+                matchedResponse = obj;
+                return true;
+              }
+              fallbackResponse = obj;
             } else if (Object.hasOwn(obj, "result") || Object.hasOwn(obj, "error")) {
               fallbackResponse = obj;
             }
@@ -2201,7 +2248,7 @@ async function createTransportSession(target, revision, transcript, recordHar) {
         const rawHar = {
           log: {
             version: "1.2",
-            creator: { name: "vitest-mcp-conformance", version: "0.1.1" },
+            creator: { name: "vitest-mcp-conformance", version: PACKAGE_VERSION },
             entries: harEntries
           }
         };
@@ -2231,11 +2278,26 @@ async function createTransportSession(target, revision, transcript, recordHar) {
     };
   }
   const timeoutMs = target.timeoutMs ?? 5e3;
+  const useProcessGroup = process.platform !== "win32";
   const child = spawn(target.command, target.args ?? [], {
     cwd: target.cwd,
     env: { ...process.env, ...target.env ?? {} },
-    stdio: ["pipe", "pipe", "pipe"]
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: useProcessGroup
   });
+  const killChildTree = (sig) => {
+    if (useProcessGroup && child.pid !== void 0) {
+      try {
+        process.kill(-child.pid, sig);
+        return;
+      } catch {
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+    }
+  };
   let stderrTail = "";
   const MAX_STDERR_TAIL = 4096;
   child.stderr.setEncoding("utf8");
@@ -2259,7 +2321,11 @@ async function createTransportSession(target, revision, transcript, recordHar) {
     spawnError = err;
     for (const [, entry] of pending.entries()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error(`Failed to spawn Stdio MCP server "${target.command}": ${err.message}`));
+      entry.reject(
+        new TransportConnectionError(`Failed to spawn Stdio MCP server "${target.command}": ${err.message}`, {
+          cause: err
+        })
+      );
     }
     pending.clear();
   });
@@ -2299,7 +2365,10 @@ async function createTransportSession(target, revision, transcript, recordHar) {
   });
   const assertStdioAlive = (method) => {
     if (spawnError) {
-      throw new Error(`Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`);
+      throw new TransportConnectionError(
+        `Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`,
+        { cause: spawnError }
+      );
     }
     if (exited || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) {
       throw formatEarlyExitError(`before "${method}" could be sent`);
@@ -2327,7 +2396,16 @@ async function createTransportSession(target, revision, transcript, recordHar) {
         if (writeErr && pending.has(id)) {
           clearTimeout(timer);
           pending.delete(id);
-          reject(formatEarlyExitError(`while writing "${method}"`));
+          if (spawnError) {
+            reject(
+              new TransportConnectionError(
+                `Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`,
+                { cause: spawnError }
+              )
+            );
+          } else {
+            reject(formatEarlyExitError(`while writing "${method}"`));
+          }
         }
       });
     });
@@ -2379,15 +2457,18 @@ async function createTransportSession(target, revision, transcript, recordHar) {
           child.stdin.end();
         } catch {
         }
-        child.kill("SIGTERM");
+        killChildTree("SIGTERM");
         const killTimer = setTimeout(() => {
           if (!exited && child.exitCode === null) {
-            child.kill("SIGKILL");
+            killChildTree("SIGKILL");
           }
         }, 500);
         killTimer.unref();
         await waitExit;
         clearTimeout(killTimer);
+        killChildTree("SIGKILL");
+      } else {
+        killChildTree("SIGKILL");
       }
     }
   };
@@ -2414,6 +2495,8 @@ function parseLastSseJsonFrame(rawSse, expectedRequestId) {
 
 // src/conformance.ts
 var HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+var SUPPORTED_STATEFUL_VERSIONS = /* @__PURE__ */ new Set(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
+var MAX_PAGINATION_PAGES = 50;
 function extractAndValidateMcpHeaderMappings(toolName, inputSchema) {
   const mappings = [];
   const seenHeaderLower = /* @__PURE__ */ new Set();
@@ -2434,7 +2517,19 @@ function extractAndValidateMcpHeaderMappings(toolName, inputSchema) {
     }
   };
   const walkPropertiesChain = (schemaNode, propPath) => {
-    for (const forbidden of ["items", "prefixItems", "oneOf", "anyOf", "allOf", "not", "if", "then", "else", "$defs", "definitions"]) {
+    for (const forbidden of [
+      "items",
+      "prefixItems",
+      "oneOf",
+      "anyOf",
+      "allOf",
+      "not",
+      "if",
+      "then",
+      "else",
+      "$defs",
+      "definitions"
+    ]) {
       if (schemaNode[forbidden] !== void 0) {
         checkDisallowedSubtree(schemaNode[forbidden], `${propPath.join(".") || "<root>"}.${forbidden}`);
       }
@@ -2522,6 +2617,7 @@ async function runMcpConformance(target, options = {}) {
   const rawTranscript = [];
   const revisionReports = [];
   const collectedHars = [];
+  let fatalTransportError;
   for (const revision of revisions) {
     const checks = [];
     const session = await createTransportSession(target, revision, rawTranscript, recordHar);
@@ -2540,6 +2636,9 @@ async function runMcpConformance(target, options = {}) {
       } catch (err) {
         const durationMs = Number((performance.now() - t0).toFixed(2));
         const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof TransportConnectionError && !fatalTransportError) {
+          fatalTransportError = msg;
+        }
         const isExpected = expectedFailures.has(id) || expectedFailures.has(fullKey);
         checks.push({
           id,
@@ -2557,20 +2656,25 @@ async function runMcpConformance(target, options = {}) {
           const { requestId, response: initResp } = await session.sendRequestDetailed("initialize", {
             protocolVersion: "2025-11-25",
             capabilities: {},
-            clientInfo: { name: "vitest-mcp-conformance", version: "0.1.1" }
+            clientInfo: { name: "vitest-mcp-conformance", version: PACKAGE_VERSION }
           });
           assertValidJsonRpcEnvelope(initResp, requestId);
           if (initResp.error) {
             throw new Error(`initialize returned JSON-RPC error ${initResp.error.code}: ${initResp.error.message}`);
           }
           const res = asObj(initResp.result, "initialize.result");
-          if (typeof res["protocolVersion"] !== "string") {
-            throw new Error("initialize.result.protocolVersion must be a string");
+          if (typeof res["protocolVersion"] !== "string" || !SUPPORTED_STATEFUL_VERSIONS.has(res["protocolVersion"])) {
+            throw new Error(
+              `initialize.result.protocolVersion must be a valid MCP protocol version (received ${JSON.stringify(res["protocolVersion"])})`
+            );
+          }
+          if (!isObj2(res["capabilities"])) {
+            throw new Error("initialize.result.capabilities must be an object");
           }
           if (!isObj2(res["serverInfo"]) || typeof res["serverInfo"]["name"] !== "string") {
             throw new Error("initialize.result.serverInfo.name must be a string");
           }
-          serverCapabilities = isObj2(res["capabilities"]) ? res["capabilities"] : {};
+          serverCapabilities = res["capabilities"];
         } else {
           const { requestId, response: discResp, httpHeaders } = await session.sendRequestDetailed(
             "server/discover",
@@ -2592,13 +2696,16 @@ async function runMcpConformance(target, options = {}) {
           if (!Array.isArray(res["supportedVersions"]) || !res["supportedVersions"].includes("2026-07-28")) {
             throw new Error('server/discover.result.supportedVersions must be an array containing "2026-07-28"');
           }
-          serverCapabilities = isObj2(res["capabilities"]) ? res["capabilities"] : {};
+          if (!isObj2(res["capabilities"])) {
+            throw new Error("server/discover.result.capabilities must be an object");
+          }
+          serverCapabilities = res["capabilities"];
         }
       });
       await runCheck("MCP-002", "JSON-RPC notification response invariant", async () => {
         if (revision === "2025-11-25") {
           const res = await session.sendNotification("notifications/initialized", {});
-          if (res.httpStatus !== void 0 && res.httpStatus !== 200 && res.httpStatus !== 202 && res.httpStatus !== 204) {
+          if (res.httpStatus !== void 0 && res.httpStatus !== 202 && res.httpStatus !== 204) {
             throw new Error(`Expected HTTP 202/204 for JSON-RPC notification, got HTTP ${res.httpStatus}`);
           }
           if (res.body !== null && res.body !== void 0) {
@@ -2678,40 +2785,63 @@ async function runMcpConformance(target, options = {}) {
       );
       let discoveredToolsCount = 0;
       await runCheck("MCP-005", "tools/list schema & envelope conformance", async () => {
-        const { requestId, response: resp, httpStatus } = await session.sendRequestDetailed("tools/list", {});
-        if (revision === "2026-07-28" && !serverCapabilities["tools"] && resp?.error?.code === -32601 && (target.kind !== "http" || httpStatus === 404)) {
-          return;
-        }
-        assertValidJsonRpcEnvelope(resp, requestId);
-        if (resp.error) {
-          if (resp.error.code === -32601 && !serverCapabilities["tools"]) {
+        let cursor;
+        const seenCursors = /* @__PURE__ */ new Set();
+        let page = 0;
+        while (true) {
+          page += 1;
+          if (page > MAX_PAGINATION_PAGES) {
+            throw new Error(`tools/list pagination exceeded ${MAX_PAGINATION_PAGES} pages without terminating`);
+          }
+          const params = cursor !== void 0 ? { cursor } : {};
+          const { requestId, response: resp, httpStatus } = await session.sendRequestDetailed("tools/list", params);
+          if (page === 1 && revision === "2026-07-28" && !serverCapabilities["tools"] && resp?.error?.code === -32601 && (target.kind !== "http" || httpStatus === 404)) {
             return;
           }
-          throw new Error(`tools/list failed: ${resp.error.code} ${resp.error.message}`);
-        }
-        const res = asObj(resp.result, "tools/list.result");
-        if (revision === "2026-07-28") {
-          assertModernResultEnvelope(res, "tools/list.result", true);
-        }
-        if (!Array.isArray(res["tools"])) {
-          throw new Error("tools/list.result.tools must be an array");
-        }
-        discoveredToolsCount = res["tools"].length;
-        for (const [idx, t] of res["tools"].entries()) {
-          const toolObj = asObj(t, `tools[${idx}]`);
-          if (typeof toolObj["name"] !== "string" || toolObj["name"].trim().length === 0) {
-            throw new Error(`tools[${idx}].name must be a non-empty string`);
+          assertValidJsonRpcEnvelope(resp, requestId);
+          if (resp.error) {
+            if (page === 1 && resp.error.code === -32601 && !serverCapabilities["tools"]) {
+              return;
+            }
+            throw new Error(`tools/list failed: ${resp.error.code} ${resp.error.message}`);
           }
-          const schema = asObj(toolObj["inputSchema"], `tools[${idx}].inputSchema`);
-          if (schema["type"] !== "object") {
-            throw new Error(`tools[${idx}] ("${toolObj["name"]}") inputSchema.type must be "object"`);
-          }
+          const res = asObj(resp.result, "tools/list.result");
           if (revision === "2026-07-28") {
-            const mappings = extractAndValidateMcpHeaderMappings(toolObj["name"], schema);
-            if (mappings.length > 0) {
-              toolHeaderMappings.set(toolObj["name"], mappings);
+            assertModernResultEnvelope(res, "tools/list.result", true);
+          }
+          if (!Array.isArray(res["tools"])) {
+            throw new Error("tools/list.result.tools must be an array");
+          }
+          for (const [idx, t] of res["tools"].entries()) {
+            const globalIdx = discoveredToolsCount + idx;
+            const toolObj = asObj(t, `tools[${globalIdx}]`);
+            if (typeof toolObj["name"] !== "string" || toolObj["name"].trim().length === 0) {
+              throw new Error(`tools[${globalIdx}].name must be a non-empty string`);
+            }
+            const schema = asObj(toolObj["inputSchema"], `tools[${globalIdx}].inputSchema`);
+            if (schema["type"] !== "object") {
+              throw new Error(`tools[${globalIdx}] ("${toolObj["name"]}") inputSchema.type must be "object"`);
+            }
+            if (revision === "2026-07-28") {
+              const mappings = extractAndValidateMcpHeaderMappings(toolObj["name"], schema);
+              if (mappings.length > 0) {
+                toolHeaderMappings.set(toolObj["name"], mappings);
+              }
             }
           }
+          discoveredToolsCount += res["tools"].length;
+          const nextCursor = res["nextCursor"];
+          if (nextCursor === void 0 || nextCursor === null) {
+            break;
+          }
+          if (typeof nextCursor !== "string" || nextCursor.length === 0) {
+            throw new Error("tools/list.result.nextCursor must be a non-empty string when present");
+          }
+          if (seenCursors.has(nextCursor)) {
+            throw new Error(`tools/list pagination cycle detected on nextCursor "${nextCursor}"`);
+          }
+          seenCursors.add(nextCursor);
+          cursor = nextCursor;
         }
       });
       if (discoveredToolsCount > 0 || serverCapabilities["tools"] !== void 0) {
@@ -2799,13 +2929,14 @@ async function runMcpConformance(target, options = {}) {
     targetDescription,
     revisions: revisionReports,
     normalizedTranscript: normalizeTranscript(rawTranscript),
-    ...mergedHar ? { sanitizedHar: mergedHar } : {}
+    ...mergedHar ? { sanitizedHar: mergedHar } : {},
+    ...fatalTransportError ? { fatalTransportError } : {}
   };
 }
 function conformanceReportToSarif(report) {
   const builder = new SarifBuilder({
     toolName: "vitest-mcp-conformance",
-    toolVersion: "0.1.1",
+    toolVersion: PACKAGE_VERSION,
     informationUri: "https://github.com/vovanmix-oss/vitest-mcp-conformance"
   });
   for (const rev of report.revisions) {
@@ -2869,12 +3000,22 @@ function isObj2(val) {
 var HELP = `vitest-mcp-conformance \u2014 Model Context Protocol wire-conformance runner (2025-11-25 default, opt-in 2026-07-28)
 
 Usage:
-  vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header <Bearer ...>] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit] [--har trace.har] [-o report.out]
-  vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit] [-o report.out]
+  vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header <Bearer ...>] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--badge badge.svg] [--har trace.har] [-o report.out]
+  vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--badge badge.svg] [-o report.out]
 `;
 var VALID_REVISIONS = /* @__PURE__ */ new Set(["2025-11-25", "2026-07-28"]);
 var VALID_FORMATS = /* @__PURE__ */ new Set(["text", "json", "sarif", "junit", "markdown"]);
-var VALUE_FLAGS = /* @__PURE__ */ new Set(["--url", "--stdio", "--auth-header", "--revisions", "--har", "--badge", "--format", "-o", "--output"]);
+var VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "--url",
+  "--stdio",
+  "--auth-header",
+  "--revisions",
+  "--har",
+  "--badge",
+  "--format",
+  "-o",
+  "--output"
+]);
 function splitCommandLine(cmdLine) {
   const args = [];
   let current = "";
@@ -2997,20 +3138,27 @@ async function runCli(rawArgv) {
     }
     const format = flags.get("--format") ?? "text";
     if (!VALID_FORMATS.has(format)) {
-      throw new Error(`Invalid --format "${format}"; expected text, json, sarif, or junit`);
+      throw new Error(`Invalid --format "${format}"; expected text, json, sarif, junit, or markdown`);
     }
     const outPath = flags.get("-o") ?? flags.get("--output");
     const report = await runMcpConformance(target, {
       revisions,
       recordHar: target.kind === "http"
     });
+    if (report.fatalTransportError) {
+      process.stderr.write(`vitest-mcp-conformance transport error: ${report.fatalTransportError}
+`);
+    }
     const badgeOut = flags.get("--badge");
     if (badgeOut) {
       await mkdir(dirname(badgeOut), { recursive: true });
       await writeFile(badgeOut, renderConformanceBadgeSvg(report), "utf8");
     }
     if (process.env["GITHUB_STEP_SUMMARY"]) {
-      await writeFile(process.env["GITHUB_STEP_SUMMARY"], formatConformanceMarkdownReport(report), { encoding: "utf8", flag: "a" });
+      await writeFile(process.env["GITHUB_STEP_SUMMARY"], formatConformanceMarkdownReport(report), {
+        encoding: "utf8",
+        flag: "a"
+      });
     }
     if (harOut && report.sanitizedHar) {
       await mkdir(dirname(harOut), { recursive: true });
@@ -3026,7 +3174,9 @@ async function runCli(rawArgv) {
     } else if (format === "markdown") {
       rendered = formatConformanceMarkdownReport(report);
     } else {
-      const lines = [`MCP Conformance Target: ${report.targetDescription} (${report.passed ? "PASSED" : "FAILED"})`];
+      const lines = [
+        `MCP Conformance Target: ${report.targetDescription} (${report.passed ? "PASSED" : "FAILED"})`
+      ];
       for (const rev of report.revisions) {
         lines.push(`
 Revision ${rev.revision}: ${rev.passed ? "PASS" : "FAIL"}`);
@@ -3043,12 +3193,15 @@ Revision ${rev.revision}: ${rev.passed ? "PASS" : "FAIL"}`);
     } else {
       process.stdout.write(rendered);
     }
+    if (report.fatalTransportError) {
+      return 2;
+    }
     return report.passed ? 0 : 1;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`vitest-mcp-conformance error: ${msg}
 `);
-    return 1;
+    return 2;
   }
 }
 function isDirectCliExecution(metaUrl, argv1) {

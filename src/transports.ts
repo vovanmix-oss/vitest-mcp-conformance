@@ -9,6 +9,15 @@ import type {
   McpTransportTarget,
   TranscriptStep,
 } from './types.js';
+import { PACKAGE_VERSION } from './version.js';
+
+export class TransportConnectionError extends Error {
+  readonly isTransportError = true;
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'TransportConnectionError';
+  }
+}
 
 export interface DetailedRequestOutcome {
   requestId: string | number;
@@ -31,11 +40,6 @@ export interface TransportSession {
   close(): Promise<void>;
 }
 
-/**
- * Encodes an MCP 2026-07-28 HTTP header value (`Mcp-Name`, `Mcp-Param-*`) per
- * Streamable HTTP "Value Encoding" rules (`=?base64?<utf8-b64>?=` sentinel when
- * non-ASCII, control chars, leading/trailing whitespace, or sentinel prefix/suffix).
- */
 export function encodeMcpHttpHeaderValue(value: string): string {
   const hasLeadingOrTrailingSpace = value !== value.trim() || /^[\t ]|[\t ]$/.test(value);
   const matchesSentinel = value.startsWith('=?base64?') && value.endsWith('?=');
@@ -59,9 +63,6 @@ export function encodeMcpHttpHeaderValue(value: string): string {
   return `=?base64?${b64}?=`;
 }
 
-/**
- * Decodes an MCP 2026-07-28 `=?base64?...?=` HTTP header value back to UTF-8 string.
- */
 export function decodeMcpHttpHeaderValue(headerVal: string): string {
   if (headerVal.startsWith('=?base64?') && headerVal.endsWith('?=')) {
     const inner = headerVal.slice('=?base64?'.length, -2);
@@ -148,7 +149,7 @@ export async function createTransportSession(
           'io.modelcontextprotocol/protocolVersion': '2026-07-28',
           'io.modelcontextprotocol/clientInfo': {
             name: 'vitest-mcp-conformance',
-            version: '0.1.1',
+            version: PACKAGE_VERSION,
           },
           'io.modelcontextprotocol/clientCapabilities': {},
           ...existingMeta,
@@ -342,7 +343,6 @@ export async function createTransportSession(
         };
         transcript.push({ revision, direction: 'client->server', payload: note });
         await transport.send(note);
-        // Yield one microtask turn so synchronous/microtask violations on notification replies are observed
         await Promise.resolve();
         if (notificationReply !== null) {
           transcript.push({ revision, direction: 'server->client', payload: notificationReply });
@@ -396,12 +396,25 @@ export async function createTransportSession(
 
       const startedIso = new Date().toISOString();
       const t0 = performance.now();
-      const resp = await fetch(target.url, {
-        method: 'POST',
-        headers: reqHeaders,
-        body: bodyText,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      let resp: Response;
+      try {
+        resp = await fetch(target.url, {
+          method: 'POST',
+          headers: reqHeaders,
+          body: bodyText,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        const causeMsg =
+          err instanceof Error && err.cause instanceof Error
+            ? `${err.message} (${err.cause.message})`
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        throw new TransportConnectionError(`Failed to connect to HTTP MCP endpoint "${target.url}": ${causeMsg}`, {
+          cause: err,
+        });
+      }
 
       const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
       const expectedRequestId = isRequest && 'id' in payload ? payload.id : undefined;
@@ -409,9 +422,6 @@ export async function createTransportSession(
       let parsedBody: unknown = null;
 
       if (ct.includes('text/event-stream') && resp.body) {
-        // Stream SSE events incrementally and cancel the response stream as soon as the JSON-RPC
-        // response arrives so keep-alive SSE streams never hang until AbortSignal.timeout, and
-        // trailing server-sent notifications never overwrite the response frame.
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let sseBuffer = '';
@@ -427,8 +437,11 @@ export async function createTransportSession(
             const obj = parseSseEventBlock(block);
             if (!obj || isServerInitiatedMessage(obj)) continue;
             if (Object.hasOwn(obj, 'id')) {
-              matchedResponse = obj;
-              return true;
+              if (expectedRequestId === undefined || obj['id'] === null || obj['id'] === expectedRequestId) {
+                matchedResponse = obj;
+                return true;
+              }
+              fallbackResponse = obj;
             } else if (Object.hasOwn(obj, 'result') || Object.hasOwn(obj, 'error')) {
               fallbackResponse = obj;
             }
@@ -479,7 +492,6 @@ export async function createTransportSession(
 
       const elapsed = Number((performance.now() - t0).toFixed(2));
 
-      // Only 2025-11-25 stateful sessions use Mcp-Session-Id; 2026-07-28 removed protocol sessions (SEP-2567)
       if (revision === '2025-11-25') {
         const returnedSession = resp.headers.get('mcp-session-id');
         if (returnedSession) {
@@ -593,7 +605,7 @@ export async function createTransportSession(
         const rawHar: Har = {
           log: {
             version: '1.2',
-            creator: { name: 'vitest-mcp-conformance', version: '0.1.1' },
+            creator: { name: 'vitest-mcp-conformance', version: PACKAGE_VERSION },
             entries: harEntries,
           },
         };
@@ -617,22 +629,38 @@ export async function createTransportSession(
               signal: AbortSignal.timeout(Math.min(timeoutMs, 2000)),
             });
           } catch {
-            // Best-effort MCP 2025-11-25 session teardown; ignore if server does not implement DELETE or already closed
+            // Best-effort MCP 2025-11-25 session teardown
           }
         }
       },
     };
   }
 
-  // Stdio child process transport
   const timeoutMs = target.timeoutMs ?? 5000;
+  const useProcessGroup = process.platform !== 'win32';
   const child: ChildProcessWithoutNullStreams = spawn(target.command, target.args ?? [], {
     cwd: target.cwd,
     env: { ...process.env, ...(target.env ?? {}) },
     stdio: ['pipe', 'pipe', 'pipe'],
+    detached: useProcessGroup,
   });
 
-  // Drain child.stderr continuously into a bounded 4 KB tail buffer to prevent OS pipe backpressure deadlocks
+  const killChildTree = (sig: NodeJS.Signals): void => {
+    if (useProcessGroup && child.pid !== undefined) {
+      try {
+        process.kill(-child.pid, sig);
+        return;
+      } catch {
+        // Fall through to direct child kill if PGID already exited
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // Ignore already-exited child
+    }
+  };
+
   let stderrTail = '';
   const MAX_STDERR_TAIL = 4096;
   child.stderr.setEncoding('utf8');
@@ -663,7 +691,11 @@ export async function createTransportSession(
     spawnError = err;
     for (const [, entry] of pending.entries()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error(`Failed to spawn Stdio MCP server "${target.command}": ${err.message}`));
+      entry.reject(
+        new TransportConnectionError(`Failed to spawn Stdio MCP server "${target.command}": ${err.message}`, {
+          cause: err,
+        }),
+      );
     }
     pending.clear();
   });
@@ -675,7 +707,6 @@ export async function createTransportSession(
     try {
       const msg = JSON.parse(trimmed) as Record<string, unknown>;
       if (isServerInitiatedMessage(msg) || !Object.hasOwn(msg, 'id')) {
-        // Server-initiated JSON-RPC notification or request — do not resolve in-flight client request
         return;
       }
       const rpcResp = msg as unknown as JsonRpcResponse;
@@ -685,7 +716,6 @@ export async function createTransportSession(
         pending.delete(rpcResp.id);
         entry.resolve(rpcResp);
       } else if (pending.size === 1) {
-        // Deliver explicit mismatched/null-id response to the sole pending request so id-correlation checks catch it immediately
         const [firstId, entry] = pending.entries().next().value!;
         clearTimeout(entry.timer);
         pending.delete(firstId);
@@ -709,7 +739,10 @@ export async function createTransportSession(
 
   const assertStdioAlive = (method: string): void => {
     if (spawnError) {
-      throw new Error(`Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`);
+      throw new TransportConnectionError(
+        `Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`,
+        { cause: spawnError },
+      );
     }
     if (exited || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) {
       throw formatEarlyExitError(`before "${method}" could be sent`);
@@ -742,7 +775,16 @@ export async function createTransportSession(
         if (writeErr && pending.has(id)) {
           clearTimeout(timer);
           pending.delete(id);
-          reject(formatEarlyExitError(`while writing "${method}"`));
+          if (spawnError) {
+            reject(
+              new TransportConnectionError(
+                `Failed to spawn Stdio MCP server "${target.command}": ${spawnError.message}`,
+                { cause: spawnError },
+              ),
+            );
+          } else {
+            reject(formatEarlyExitError(`while writing "${method}"`));
+          }
         }
       });
     });
@@ -796,24 +838,23 @@ export async function createTransportSession(
         } catch {
           // ignore already-closed stdin
         }
-        child.kill('SIGTERM');
+        killChildTree('SIGTERM');
         const killTimer = setTimeout(() => {
           if (!exited && child.exitCode === null) {
-            child.kill('SIGKILL');
+            killChildTree('SIGKILL');
           }
         }, 500);
         killTimer.unref();
         await waitExit;
         clearTimeout(killTimer);
+        killChildTree('SIGKILL');
+      } else {
+        killChildTree('SIGKILL');
       }
     },
   };
 }
 
-/**
- * Parses an SSE payload string and extracts the JSON-RPC response frame, ignoring
- * server-initiated notifications or requests so trailing notifications never overwrite a response.
- */
 export function parseLastSseJsonFrame(rawSse: string, expectedRequestId?: string | number): unknown {
   const events = rawSse.split(/\r?\n\r?\n/);
   let matchedById: Record<string, unknown> | null = null;

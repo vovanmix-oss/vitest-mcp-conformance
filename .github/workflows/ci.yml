@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: ['20', '22']
+        node-version: ['22', '24']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -23,4 +23,52 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - run: npm test
+      - name: Enforce action/cli.mjs bundle parity
+        run: git diff --exit-code action/cli.mjs
+      - run: npm run test:coverage
+      - run: npm run verify:real
+      - name: Clean-room npm pack consumer verification (Vitest 3 & Vitest 5)
+        if: matrix.node-version == '22'
+        run: |
+          TGZ="$(pwd)/$(npm pack --silent | tail -n 1)"
+          for VVER in 3 5; do
+            CDIR="/tmp/vmc-consumer-v${VVER}"
+            rm -rf "$CDIR" && mkdir -p "$CDIR"
+            cd "$CDIR"
+            npm init -y >/dev/null
+            npm pkg set type=module
+            npm install --no-audit --no-fund --silent "vitest@${VVER}" "$TGZ" typescript @types/node
+            cat << 'INNER' > check.test.ts
+          import { expect, test } from 'vitest';
+          import 'vitest-mcp-conformance/vitest';
+          import { normalizeTranscript, type McpTransportTarget } from 'vitest-mcp-conformance';
+
+          test('clean-room vitest consumer', async () => {
+            expect(normalizeTranscript([])).toEqual([]);
+            const target: McpTransportTarget = {
+              kind: 'handler',
+              handle(msg) {
+                if (!('id' in msg)) return null;
+                if (msg.method === 'initialize') {
+                  return { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 't', version: '1' } } };
+                }
+                if (msg.method === 'ping') return { jsonrpc: '2.0', id: msg.id, result: {} };
+                if (msg.method === 'tools/list') return { jsonrpc: '2.0', id: msg.id, result: { tools: [] } };
+                return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } };
+              },
+            };
+            await expect(target).toPassMcpConformance();
+          });
+          INNER
+            npx tsc --noEmit --strict --skipLibCheck --module NodeNext --moduleResolution NodeNext --target ES2022 check.test.ts
+            npx vitest run
+          done
+
+  node20-action-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: node action/cli.mjs --help

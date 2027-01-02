@@ -2,6 +2,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
+export interface MockOAuth21ServerOptions {
+  tokenTtlMs?: number;
+  codeTtlMs?: number;
+}
+
 export interface MockOAuth21Server {
   issuerUrl: string;
   protectedResourceMetadataUrl: string;
@@ -31,6 +36,7 @@ interface AuthCodeRecord {
   redirectUri: string;
   codeChallenge: string;
   scope: string;
+  expiresAt: number;
   resource?: string;
 }
 
@@ -49,17 +55,12 @@ const FORBIDDEN_REDIRECT_SCHEMES = new Set([
   'ftp:',
 ]);
 
-/**
- * Starts a local loopback (`127.0.0.1:0`) OAuth 2.1 mock authorization server supporting:
- * - RFC 8414 `/.well-known/oauth-authorization-server` (with RFC 9207 `iss` parameter support)
- * - RFC 9728 `/.well-known/oauth-protected-resource` (including path-scoped `/.well-known/oauth-protected-resource/*`) + `WWW-Authenticate` challenge header
- * - RFC 7591 Dynamic Client Registration (`POST /register`)
- * - OAuth 2.1 Authorization Code + mandatory PKCE `S256` + RFC 9207 `iss` + RFC 8707 `resource` (`GET /authorize`, `POST /token`)
- */
-export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
+export async function startMockOAuth21Server(options: MockOAuth21ServerOptions = {}): Promise<MockOAuth21Server> {
+  const tokenTtlMs = options.tokenTtlMs ?? 3_600_000;
+  const codeTtlMs = options.codeTtlMs ?? 300_000;
   const clients = new Map<string, RegisteredClient>();
   const authCodes = new Map<string, AuthCodeRecord>();
-  const validTokens = new Map<string, { scope: string; resource?: string }>();
+  const validTokens = new Map<string, { scope: string; expiresAt: number; resource?: string }>();
   let issuerUrl = '';
 
   const issueCode = (input: {
@@ -75,6 +76,7 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
       redirectUri: input.redirectUri,
       codeChallenge: input.codeChallenge,
       scope: input.scope ?? 'mcp:tools',
+      expiresAt: Date.now() + codeTtlMs,
       ...(input.resource ? { resource: input.resource } : {}),
     });
     return code;
@@ -215,8 +217,14 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
         const requestedResource = params.get('resource') ?? undefined;
 
         const record = authCodes.get(code);
-        authCodes.delete(code); // single-use authorization code
-        if (!record || record.clientId !== clientId || record.redirectUri !== redirectUri || !verifier) {
+        authCodes.delete(code);
+        if (
+          !record ||
+          Date.now() >= record.expiresAt ||
+          record.clientId !== clientId ||
+          record.redirectUri !== redirectUri ||
+          !verifier
+        ) {
           return sendJson(res, 400, { error: 'invalid_grant' });
         }
         if (requestedResource !== undefined && !isValidResourceIndicator(requestedResource)) {
@@ -225,8 +233,6 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
             error_description: 'RFC 8707 resource indicator must be an absolute URI without a fragment',
           });
         }
-        // RFC 8707 §2.1/§2.2: if the authorization grant was bound to a specific resource at /authorize,
-        // /token cannot silently drop or alter that resource binding (unbound grants may still downscope at /token).
         if (record.resource !== undefined && record.resource !== requestedResource) {
           return sendJson(res, 400, {
             error: 'invalid_target',
@@ -243,12 +249,13 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
         const boundResource = requestedResource ?? record.resource;
         validTokens.set(accessToken, {
           scope: record.scope,
+          expiresAt: Date.now() + tokenTtlMs,
           ...(boundResource ? { resource: boundResource } : {}),
         });
         return sendJson(res, 200, {
           access_token: accessToken,
           token_type: 'Bearer',
-          expires_in: 3600,
+          expires_in: Math.max(1, Math.round(tokenTtlMs / 1000)),
           scope: record.scope,
         });
       }
@@ -282,8 +289,13 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
       if (!authHeader) return false;
       const m = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
       if (!m) return false;
-      const tok = validTokens.get(m[1]!);
+      const tokenKey = m[1]!;
+      const tok = validTokens.get(tokenKey);
       if (!tok) return false;
+      if (Date.now() >= tok.expiresAt) {
+        validTokens.delete(tokenKey);
+        return false;
+      }
       if (expectedResource !== undefined && tok.resource !== expectedResource) {
         return false;
       }
@@ -298,13 +310,6 @@ export async function startMockOAuth21Server(): Promise<MockOAuth21Server> {
   };
 }
 
-/**
- * Validates an OAuth 2.1 `redirect_uri` per OAuth 2.1 §2.3.1 / §8.4.2 and RFC 8252:
- * - No `#fragment` component allowed
- * - `https:` with non-empty hostname
- * - `http:` strictly on loopback (`127.0.0.1`, `localhost`, `[::1]`)
- * - Native custom URI schemes (`cursor://...`, `vscode://...`, `com.example.app:/callback`) excluding dangerous browser pseudo-schemes (`javascript:`, `data:`, `file:`, etc.)
- */
 export function isValidRedirectUri(uri: string): boolean {
   try {
     const parsed = new URL(uri);

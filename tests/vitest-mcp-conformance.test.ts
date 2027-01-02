@@ -540,8 +540,8 @@ describe('vitest-mcp-conformance — authentic 2025-11-25 & 2026-07-28 HTTP/SSE 
       '',
       'arg with spaces',
     ]);
-    expect(await runCli(['--unknown-flag'])).toBe(1);
-    expect(await runCli(['--url=http://127.0.0.1:1/mcp', '--format=bogus'])).toBe(1);
+    expect(await runCli(['--unknown-flag'])).toBe(2);
+    expect(await runCli(['--url=http://127.0.0.1:1/mcp', '--format=bogus'])).toBe(2);
 
     const sse = parseLastSseJsonFrame('event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\ndata: [DONE]\n\n');
     expect(sse).toEqual({ jsonrpc: '2.0', id: 1, result: {} });

@@ -13,14 +13,22 @@ inputs:
     description: 'Stdio MCP server command to spawn and test'
     required: false
     default: ''
+  auth-header:
+    description: 'Optional Authorization header value for HTTP targets (e.g. Bearer <token>)'
+    required: false
+    default: ''
   revisions:
     description: 'Comma-separated MCP revisions to verify (e.g. 2025-11-25 or 2025-11-25,2026-07-28)'
     required: false
     default: '2025-11-25'
   format:
-    description: 'Output format: text, json, sarif, or junit'
+    description: 'Output format: text, json, sarif, junit, or markdown'
     required: false
     default: 'text'
+  badge:
+    description: 'Optional output path for SVG conformance badge'
+    required: false
+    default: ''
   har:
     description: 'Optional output path for sanitized HAR 1.2 wire trace'
     required: false
@@ -37,8 +45,10 @@ runs:
       env:
         VMC_URL: ${{ inputs.url }}
         VMC_STDIO: ${{ inputs.stdio }}
+        VMC_AUTH: ${{ inputs.auth-header }}
         VMC_REVS: ${{ inputs.revisions }}
         VMC_FMT: ${{ inputs.format }}
+        VMC_BADGE: ${{ inputs.badge }}
         VMC_HAR: ${{ inputs.har }}
         VMC_OUT: ${{ inputs.output }}
       run: |
@@ -54,6 +64,8 @@ runs:
         ARGS=("--revisions" "$VMC_REVS" "--format" "$VMC_FMT")
         [ -n "$VMC_URL" ] && ARGS+=("--url" "$VMC_URL")
         [ -n "$VMC_STDIO" ] && ARGS+=("--stdio" "$VMC_STDIO")
+        [ -n "$VMC_AUTH" ] && ARGS+=("--auth-header" "$VMC_AUTH")
+        [ -n "$VMC_BADGE" ] && ARGS+=("--badge" "$VMC_BADGE")
         [ -n "$VMC_HAR" ] && ARGS+=("--har" "$VMC_HAR")
         [ -n "$VMC_OUT" ] && ARGS+=("-o" "$VMC_OUT")
         node "$CLI_ENTRY" "${ARGS[@]}"

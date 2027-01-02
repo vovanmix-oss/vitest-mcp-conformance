@@ -11,13 +11,23 @@ import type { McpProtocolRevision, McpTransportTarget } from './types.js';
 const HELP = `vitest-mcp-conformance — Model Context Protocol wire-conformance runner (2025-11-25 default, opt-in 2026-07-28)
 
 Usage:
-  vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header <Bearer ...>] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit] [--har trace.har] [-o report.out]
-  vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit] [-o report.out]
+  vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header <Bearer ...>] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--badge badge.svg] [--har trace.har] [-o report.out]
+  vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--badge badge.svg] [-o report.out]
 `;
 
 const VALID_REVISIONS = new Set<string>(['2025-11-25', '2026-07-28']);
 const VALID_FORMATS = new Set<string>(['text', 'json', 'sarif', 'junit', 'markdown']);
-const VALUE_FLAGS = new Set(['--url', '--stdio', '--auth-header', '--revisions', '--har', '--badge', '--format', '-o', '--output']);
+const VALUE_FLAGS = new Set([
+  '--url',
+  '--stdio',
+  '--auth-header',
+  '--revisions',
+  '--har',
+  '--badge',
+  '--format',
+  '-o',
+  '--output',
+]);
 
 export function splitCommandLine(cmdLine: string): string[] {
   const args: string[] = [];
@@ -152,7 +162,7 @@ export async function runCli(rawArgv: string[]): Promise<number> {
 
     const format = flags.get('--format') ?? 'text';
     if (!VALID_FORMATS.has(format)) {
-      throw new Error(`Invalid --format "${format}"; expected text, json, sarif, or junit`);
+      throw new Error(`Invalid --format "${format}"; expected text, json, sarif, junit, or markdown`);
     }
     const outPath = flags.get('-o') ?? flags.get('--output');
 
@@ -161,13 +171,20 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       recordHar: target.kind === 'http',
     });
 
+    if (report.fatalTransportError) {
+      process.stderr.write(`vitest-mcp-conformance transport error: ${report.fatalTransportError}\n`);
+    }
+
     const badgeOut = flags.get('--badge');
     if (badgeOut) {
       await mkdir(dirname(badgeOut), { recursive: true });
       await writeFile(badgeOut, renderConformanceBadgeSvg(report), 'utf8');
     }
     if (process.env['GITHUB_STEP_SUMMARY']) {
-      await writeFile(process.env['GITHUB_STEP_SUMMARY'], formatConformanceMarkdownReport(report), { encoding: 'utf8', flag: 'a' });
+      await writeFile(process.env['GITHUB_STEP_SUMMARY'], formatConformanceMarkdownReport(report), {
+        encoding: 'utf8',
+        flag: 'a',
+      });
     }
     if (harOut && report.sanitizedHar) {
       await mkdir(dirname(harOut), { recursive: true });
@@ -184,7 +201,9 @@ export async function runCli(rawArgv: string[]): Promise<number> {
     } else if (format === 'markdown') {
       rendered = formatConformanceMarkdownReport(report);
     } else {
-      const lines: string[] = [`MCP Conformance Target: ${report.targetDescription} (${report.passed ? 'PASSED' : 'FAILED'})`];
+      const lines: string[] = [
+        `MCP Conformance Target: ${report.targetDescription} (${report.passed ? 'PASSED' : 'FAILED'})`,
+      ];
       for (const rev of report.revisions) {
         lines.push(`\nRevision ${rev.revision}: ${rev.passed ? 'PASS' : 'FAIL'}`);
         for (const c of rev.checks) {
@@ -202,11 +221,14 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       process.stdout.write(rendered);
     }
 
+    if (report.fatalTransportError) {
+      return 2;
+    }
     return report.passed ? 0 : 1;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`vitest-mcp-conformance error: ${msg}\n`);
-    return 1;
+    return 2;
   }
 }
 

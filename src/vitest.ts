@@ -3,11 +3,17 @@ import { mcpConformanceMatchers, type McpConformanceCustomMatchers } from './mat
 
 expect.extend(mcpConformanceMatchers);
 
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Chai {
+    // eslint-disable-next-line @typescript-eslint/no-empty-object-type
+    interface Assertion extends McpConformanceCustomMatchers<void> {}
+  }
+}
+
 declare module 'vitest' {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-empty-object-type
-  interface Assertion<T = any> extends McpConformanceCustomMatchers<T> {}
   // eslint-disable-next-line @typescript-eslint/no-empty-object-type
-  interface AsymmetricMatchersContaining extends McpConformanceCustomMatchers {}
+  interface AsymmetricMatchersContaining extends McpConformanceCustomMatchers<void> {}
 }
 
 export { mcpConformanceMatchers, type McpConformanceCustomMatchers };

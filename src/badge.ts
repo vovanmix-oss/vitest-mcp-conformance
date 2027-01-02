@@ -1,13 +1,31 @@
 import type { ConformanceSuiteReport } from './types.js';
 
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeMdCell(raw: string): string {
+  return raw
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\|/g, '\\|')
+    .replace(/`/g, '\\`');
+}
+
 export function renderConformanceBadgeSvg(report: ConformanceSuiteReport): string {
   const revLabel = report.revisions.map((r) => r.revision).join(' + ') || '2025-11-25';
-  const left = `MCP ${revLabel}`;
-  const right = report.passed ? 'conformance passing' : 'conformance failing';
+  const leftRaw = `MCP ${revLabel}`;
+  const rightRaw = report.passed ? 'conformance passing' : 'conformance failing';
   const color = report.passed ? '#0f766e' : '#b91c1c';
-  const leftWidth = Math.max(96, left.length * 7 + 16);
-  const rightWidth = Math.max(126, right.length * 6.8 + 16);
+  const leftWidth = Math.max(96, leftRaw.length * 7 + 16);
+  const rightWidth = Math.max(126, rightRaw.length * 6.8 + 16);
   const totalWidth = Math.round(leftWidth + rightWidth);
+  const left = escapeXml(leftRaw);
+  const right = escapeXml(rightRaw);
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="20" role="img" aria-label="${left}: ${right}">
   <title>${left}: ${right}</title>
@@ -24,18 +42,21 @@ export function renderConformanceBadgeSvg(report: ConformanceSuiteReport): strin
 }
 
 export function formatConformanceMarkdownReport(report: ConformanceSuiteReport): string {
+  const safeTarget = report.targetDescription.replace(/\r?\n+/g, ' ').replace(/`/g, "'");
   const lines = [
     '<!-- vovanmix-oss:vitest-mcp-conformance -->',
     `### MCP Wire Conformance (${report.passed ? 'PASSED' : 'FAILED'})`,
     '',
-    `Target: \`${report.targetDescription}\``,
+    `Target: \`${safeTarget}\``,
     '',
     '| Revision | Check ID | Check | Status | Latency |',
     '| :--- | :--- | :--- | :--- | ---: |',
   ];
   for (const rev of report.revisions) {
     for (const c of rev.checks) {
-      lines.push(`| \`${rev.revision}\` | \`${c.id}\` | ${c.title} | **${c.status}** | ${c.durationMs}ms |`);
+      lines.push(
+        `| \`${escapeMdCell(rev.revision)}\` | \`${escapeMdCell(c.id)}\` | ${escapeMdCell(c.title)} | **${c.status}** | ${c.durationMs}ms |`,
+      );
     }
   }
   return lines.join('\n') + '\n';
