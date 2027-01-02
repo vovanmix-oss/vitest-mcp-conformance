@@ -2996,12 +2996,527 @@ function isObj2(val) {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
+// src/oauth-mock.ts
+import { createHash, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+var LOOPBACK_REDIRECT_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+var FORBIDDEN_REDIRECT_SCHEMES = /* @__PURE__ */ new Set([
+  "javascript:",
+  "data:",
+  "vbscript:",
+  "file:",
+  "blob:",
+  "about:",
+  "mailto:",
+  "tel:",
+  "ws:",
+  "wss:",
+  "ftp:"
+]);
+function parseFormOrJsonParams(raw) {
+  if (raw.trim().startsWith("{")) {
+    let parsedJson;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (typeof parsedJson !== "object" || parsedJson === null || Array.isArray(parsedJson)) {
+      return null;
+    }
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(parsedJson)) {
+      if (typeof v === "string") params.set(k, v);
+    }
+    return params;
+  }
+  return new URLSearchParams(raw);
+}
+async function startMockOAuth21Server(options = {}) {
+  const tokenTtlMs = options.tokenTtlMs ?? 36e5;
+  const codeTtlMs = options.codeTtlMs ?? 3e5;
+  const clients = /* @__PURE__ */ new Map();
+  const authCodes = /* @__PURE__ */ new Map();
+  const validTokens = /* @__PURE__ */ new Map();
+  const refreshTokens = /* @__PURE__ */ new Map();
+  const rotatedRefreshGrants = /* @__PURE__ */ new Map();
+  let issuerUrl = "";
+  const revokeGrantFamily = (grantId) => {
+    for (const [atKey, atRec] of validTokens) {
+      if (atRec.grantId === grantId) {
+        validTokens.delete(atKey);
+      }
+    }
+    for (const [rtKey, rtRec] of refreshTokens) {
+      if (rtRec.grantId === grantId) {
+        refreshTokens.delete(rtKey);
+      }
+    }
+  };
+  const revokeTokenInternal = (token) => {
+    const rt = refreshTokens.get(token);
+    if (rt) {
+      revokeGrantFamily(rt.grantId);
+      return true;
+    }
+    const rotated = rotatedRefreshGrants.get(token);
+    if (rotated) {
+      revokeGrantFamily(rotated.grantId);
+      rotatedRefreshGrants.delete(token);
+      return true;
+    }
+    const at = validTokens.get(token);
+    if (at) {
+      validTokens.delete(token);
+      return true;
+    }
+    return false;
+  };
+  const issueCode = (input) => {
+    const code = "code_" + randomBytes(12).toString("hex");
+    authCodes.set(code, {
+      clientId: input.clientId,
+      redirectUri: input.redirectUri,
+      codeChallenge: input.codeChallenge,
+      scope: input.scope ?? "mcp:tools",
+      expiresAt: Date.now() + codeTtlMs,
+      ...input.resource ? { resource: input.resource } : {}
+    });
+    return code;
+  };
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", issuerUrl || "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/.well-known/oauth-authorization-server") {
+        return sendJson(res, 200, {
+          issuer: issuerUrl,
+          authorization_endpoint: `${issuerUrl}/authorize`,
+          token_endpoint: `${issuerUrl}/token`,
+          registration_endpoint: `${issuerUrl}/register`,
+          revocation_endpoint: `${issuerUrl}/revoke`,
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+          revocation_endpoint_auth_methods_supported: ["none"],
+          authorization_response_iss_parameter_supported: true,
+          client_id_metadata_document_supported: true
+        });
+      }
+      if (req.method === "GET" && (url.pathname === "/.well-known/oauth-protected-resource" || url.pathname.startsWith("/.well-known/oauth-protected-resource/"))) {
+        const suffix = url.pathname.slice("/.well-known/oauth-protected-resource".length);
+        return sendJson(res, 200, {
+          resource: suffix && suffix !== "/" ? `${issuerUrl}${suffix}` : issuerUrl,
+          authorization_servers: [issuerUrl],
+          bearer_methods_supported: ["header"]
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/register") {
+        let body;
+        try {
+          body = JSON.parse(await readBody(req));
+        } catch {
+          return sendJson(res, 400, {
+            error: "invalid_client_metadata",
+            error_description: "Request body must be valid JSON"
+          });
+        }
+        if (typeof body !== "object" || body === null || Array.isArray(body)) {
+          return sendJson(res, 400, { error: "invalid_client_metadata" });
+        }
+        const rec = body;
+        const rawUris = rec["redirect_uris"];
+        if (!Array.isArray(rawUris) || rawUris.length === 0 || !rawUris.every((u) => typeof u === "string" && isValidRedirectUri(u))) {
+          return sendJson(res, 400, { error: "invalid_redirect_uri" });
+        }
+        const redirectUris = rawUris;
+        const appType = typeof rec["application_type"] === "string" ? rec["application_type"] : "native";
+        const clientId = "mcp_client_" + randomBytes(8).toString("hex");
+        clients.set(clientId, { clientId, redirectUris, applicationType: appType });
+        return sendJson(res, 201, {
+          client_id: clientId,
+          redirect_uris: redirectUris,
+          application_type: appType,
+          token_endpoint_auth_method: "none",
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"]
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/authorize") {
+        const clientId = url.searchParams.get("client_id") ?? "";
+        const redirectUri = url.searchParams.get("redirect_uri") ?? "";
+        const challenge = url.searchParams.get("code_challenge") ?? "";
+        const method = url.searchParams.get("code_challenge_method") ?? "";
+        const state = url.searchParams.get("state") ?? "";
+        const scope = url.searchParams.get("scope") ?? "mcp:tools";
+        const resource = url.searchParams.get("resource") ?? void 0;
+        const client = clients.get(clientId);
+        if (!client || !client.redirectUris.includes(redirectUri) || method !== "S256" || !challenge) {
+          return sendJson(res, 400, {
+            error: "invalid_request",
+            error_description: "OAuth 2.1 requires registered client, exact redirect_uri, and PKCE S256"
+          });
+        }
+        if (resource !== void 0 && !isValidResourceIndicator(resource)) {
+          return sendJson(res, 400, {
+            error: "invalid_target",
+            error_description: "RFC 8707 resource indicator must be an absolute URI without a fragment"
+          });
+        }
+        const code = issueCode({ clientId, redirectUri, codeChallenge: challenge, scope, resource });
+        const redirectTarget = new URL(redirectUri);
+        redirectTarget.searchParams.set("code", code);
+        redirectTarget.searchParams.set("iss", issuerUrl);
+        if (state) redirectTarget.searchParams.set("state", state);
+        res.writeHead(302, { location: redirectTarget.toString() });
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/token") {
+        const raw = await readBody(req);
+        const params = parseFormOrJsonParams(raw);
+        if (!params) {
+          return sendJson(res, 400, {
+            error: "invalid_request",
+            error_description: "Malformed JSON in token request"
+          });
+        }
+        const grantType = params.get("grant_type");
+        if (grantType === "refresh_token") {
+          const rtKey = params.get("refresh_token") ?? "";
+          const clientId2 = params.get("client_id") ?? "";
+          const replayed = rotatedRefreshGrants.get(rtKey);
+          if (replayed && (!clientId2 || replayed.clientId === clientId2)) {
+            revokeGrantFamily(replayed.grantId);
+            rotatedRefreshGrants.delete(rtKey);
+            return sendJson(res, 400, {
+              error: "invalid_grant",
+              error_description: "Rotated refresh token replay detected; grant family revoked"
+            });
+          }
+          const rtRecord = refreshTokens.get(rtKey);
+          if (!rtRecord || Date.now() >= rtRecord.expiresAt || clientId2 && rtRecord.clientId !== clientId2) {
+            if (rtRecord && Date.now() >= rtRecord.expiresAt) refreshTokens.delete(rtKey);
+            return sendJson(res, 400, { error: "invalid_grant", error_description: "Refresh token invalid or revoked" });
+          }
+          refreshTokens.delete(rtKey);
+          rotatedRefreshGrants.set(rtKey, { grantId: rtRecord.grantId, clientId: rtRecord.clientId });
+          const nextAccessToken = "mcp_at_" + randomBytes(16).toString("hex");
+          const nextRefreshToken = "mcp_rt_" + randomBytes(16).toString("hex");
+          validTokens.set(nextAccessToken, {
+            grantId: rtRecord.grantId,
+            clientId: rtRecord.clientId,
+            scope: rtRecord.scope,
+            expiresAt: Date.now() + tokenTtlMs,
+            ...rtRecord.resource ? { resource: rtRecord.resource } : {}
+          });
+          refreshTokens.set(nextRefreshToken, {
+            ...rtRecord,
+            expiresAt: Date.now() + tokenTtlMs * 24
+          });
+          return sendJson(res, 200, {
+            access_token: nextAccessToken,
+            refresh_token: nextRefreshToken,
+            token_type: "Bearer",
+            expires_in: Math.max(1, Math.round(tokenTtlMs / 1e3)),
+            scope: rtRecord.scope
+          });
+        }
+        if (grantType !== "authorization_code") {
+          return sendJson(res, 400, { error: "unsupported_grant_type" });
+        }
+        const code = params.get("code") ?? "";
+        const verifier = params.get("code_verifier") ?? "";
+        const clientId = params.get("client_id") ?? "";
+        const redirectUri = params.get("redirect_uri") ?? "";
+        const requestedResource = params.get("resource") ?? void 0;
+        const record = authCodes.get(code);
+        authCodes.delete(code);
+        if (!record || Date.now() >= record.expiresAt || record.clientId !== clientId || record.redirectUri !== redirectUri || !verifier) {
+          return sendJson(res, 400, { error: "invalid_grant" });
+        }
+        if (requestedResource !== void 0 && !isValidResourceIndicator(requestedResource)) {
+          return sendJson(res, 400, {
+            error: "invalid_target",
+            error_description: "RFC 8707 resource indicator must be an absolute URI without a fragment"
+          });
+        }
+        if (record.resource !== void 0 && record.resource !== requestedResource) {
+          return sendJson(res, 400, {
+            error: "invalid_target",
+            error_description: "RFC 8707 resource indicator mismatch"
+          });
+        }
+        const computedChallenge = computePkceS256Challenge(verifier);
+        if (computedChallenge !== record.codeChallenge) {
+          return sendJson(res, 400, { error: "invalid_grant", error_description: "PKCE S256 verification failed" });
+        }
+        const grantId = "grant_" + randomBytes(12).toString("hex");
+        const accessToken = "mcp_at_" + randomBytes(16).toString("hex");
+        const refreshToken = "mcp_rt_" + randomBytes(16).toString("hex");
+        const boundResource = requestedResource ?? record.resource;
+        validTokens.set(accessToken, {
+          grantId,
+          clientId,
+          scope: record.scope,
+          expiresAt: Date.now() + tokenTtlMs,
+          ...boundResource ? { resource: boundResource } : {}
+        });
+        refreshTokens.set(refreshToken, {
+          grantId,
+          clientId,
+          scope: record.scope,
+          expiresAt: Date.now() + tokenTtlMs * 24,
+          ...boundResource ? { resource: boundResource } : {}
+        });
+        return sendJson(res, 200, {
+          access_token: accessToken,
+          refresh_token: refreshToken,
+          token_type: "Bearer",
+          expires_in: Math.max(1, Math.round(tokenTtlMs / 1e3)),
+          scope: record.scope
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/revoke") {
+        const raw = await readBody(req);
+        const params = parseFormOrJsonParams(raw);
+        if (!params) {
+          return sendJson(res, 400, { error: "invalid_request", error_description: "Malformed revocation body" });
+        }
+        const token = (params.get("token") ?? "").trim();
+        if (!token) {
+          return sendJson(res, 400, { error: "invalid_request", error_description: "Missing required token parameter" });
+        }
+        revokeTokenInternal(token);
+        return sendJson(res, 200, {});
+      }
+      sendJson(res, 404, { error: "not_found" });
+    } catch {
+      if (!res.headersSent) {
+        sendJson(res, 400, { error: "invalid_request", error_description: "Unhandled request error" });
+      } else {
+        res.end();
+      }
+    }
+  });
+  await new Promise((resolve2) => {
+    server.listen(0, "127.0.0.1", () => resolve2());
+  });
+  const addr = server.address();
+  issuerUrl = `http://127.0.0.1:${addr.port}`;
+  const protectedResourceMetadataUrl = `${issuerUrl}/.well-known/oauth-protected-resource`;
+  return {
+    issuerUrl,
+    protectedResourceMetadataUrl,
+    wwwAuthenticateHeader: `Bearer resource_metadata="${protectedResourceMetadataUrl}"`,
+    registerEndpoint: `${issuerUrl}/register`,
+    authorizeEndpoint: `${issuerUrl}/authorize`,
+    tokenEndpoint: `${issuerUrl}/token`,
+    revocationEndpoint: `${issuerUrl}/revoke`,
+    verifyBearerHeader(authHeader, expectedResource) {
+      if (!authHeader) return false;
+      const m = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+      if (!m) return false;
+      const tokenKey = m[1];
+      const tok = validTokens.get(tokenKey);
+      if (!tok) return false;
+      if (Date.now() >= tok.expiresAt) {
+        validTokens.delete(tokenKey);
+        return false;
+      }
+      if (expectedResource !== void 0 && tok.resource !== expectedResource) {
+        return false;
+      }
+      return true;
+    },
+    revokeToken: revokeTokenInternal,
+    issueCodeWithPkce: issueCode,
+    async close() {
+      await new Promise((resolve2, reject) => {
+        server.close((err) => err ? reject(err) : resolve2());
+      });
+    }
+  };
+}
+function isValidRedirectUri(uri) {
+  try {
+    const parsed = new URL(uri);
+    if (parsed.hash !== "") return false;
+    const proto = parsed.protocol.toLowerCase();
+    if (FORBIDDEN_REDIRECT_SCHEMES.has(proto)) return false;
+    if (proto === "https:") {
+      return parsed.hostname.length > 0;
+    }
+    if (proto === "http:") {
+      return LOOPBACK_REDIRECT_HOSTS.has(parsed.hostname.toLowerCase());
+    }
+    if (!/^[a-z][a-z0-9+.-]*:$/.test(proto)) {
+      return false;
+    }
+    return parsed.hostname.length > 0 || parsed.pathname.startsWith("/");
+  } catch {
+    return false;
+  }
+}
+function isValidResourceIndicator(resourceUri) {
+  try {
+    const parsed = new URL(resourceUri);
+    if (parsed.hash !== "") return false;
+    const proto = parsed.protocol.toLowerCase();
+    if (FORBIDDEN_REDIRECT_SCHEMES.has(proto)) return false;
+    if (proto === "http:" || proto === "https:") {
+      return parsed.hostname.length > 0;
+    }
+    return /^[a-z][a-z0-9+.-]*:$/.test(proto) && (parsed.hostname.length > 0 || parsed.pathname.startsWith("/"));
+  } catch {
+    return false;
+  }
+}
+function computePkceS256Challenge(codeVerifier) {
+  return createHash("sha256").update(codeVerifier, "ascii").digest("base64url");
+}
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "cache-control": "no-store"
+  });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve2, reject) => {
+    const chunks = [];
+    let total = 0;
+    const MAX_BODY = 1024 * 1024;
+    req.on("data", (c) => {
+      total += c.length;
+      if (total > MAX_BODY) {
+        reject(new Error("Payload too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve2(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+// src/security-conformance.ts
+import { randomBytes as randomBytes2 } from "node:crypto";
+async function runOAuthRevocationConformance(oauth, protectedResourceProbe) {
+  const failures = [];
+  let stepsPassed = 0;
+  const totalSteps = 6;
+  const metaResp = await fetch(`${oauth.issuerUrl}/.well-known/oauth-authorization-server`);
+  const meta = await metaResp.json();
+  if (metaResp.status === 200 && typeof meta["revocation_endpoint"] === "string" && Array.isArray(meta["code_challenge_methods_supported"]) && meta["code_challenge_methods_supported"].includes("S256")) {
+    stepsPassed += 1;
+  } else {
+    failures.push("AS metadata missing revocation_endpoint or S256 PKCE declaration.");
+  }
+  const redirectUri = "http://127.0.0.1:54321/callback";
+  const regResp = await fetch(oauth.registerEndpoint, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ redirect_uris: [redirectUri], application_type: "native" })
+  });
+  const reg = await regResp.json();
+  if (regResp.status === 201 && reg.client_id) {
+    stepsPassed += 1;
+  } else {
+    failures.push(`DCR /register failed with HTTP ${regResp.status}.`);
+    return { passed: false, stepsPassed, totalSteps, failures };
+  }
+  const verifier = randomBytes2(32).toString("base64url");
+  const challenge = computePkceS256Challenge(verifier);
+  const authUrl = new URL(oauth.authorizeEndpoint);
+  authUrl.searchParams.set("client_id", reg.client_id);
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("code_challenge", challenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
+  const authResp = await fetch(authUrl, { redirect: "manual" });
+  const loc = authResp.headers.get("location") ?? "";
+  const code = loc ? new URL(loc).searchParams.get("code") ?? "" : "";
+  const tokResp = await fetch(oauth.tokenEndpoint, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      code_verifier: verifier,
+      client_id: reg.client_id,
+      redirect_uri: redirectUri
+    })
+  });
+  const tok = await tokResp.json();
+  if (tokResp.status === 200 && tok.access_token && tok.refresh_token) {
+    stepsPassed += 1;
+  } else {
+    failures.push("PKCE S256 token exchange did not return access_token and refresh_token.");
+    return { passed: false, stepsPassed, totalSteps, failures };
+  }
+  const bearer = `Bearer ${tok.access_token}`;
+  const preOk = oauth.verifyBearerHeader(bearer) && (protectedResourceProbe ? await protectedResourceProbe(bearer) === 200 : true);
+  if (preOk) {
+    stepsPassed += 1;
+  } else {
+    failures.push("Valid access_token failed pre-revocation bearer verification.");
+  }
+  const revResp = await fetch(oauth.revocationEndpoint, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      token: tok.refresh_token,
+      token_type_hint: "refresh_token",
+      client_id: reg.client_id
+    })
+  });
+  const refreshRetry = await fetch(oauth.tokenEndpoint, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: tok.refresh_token,
+      client_id: reg.client_id
+    })
+  });
+  const postProbeOk = protectedResourceProbe ? await protectedResourceProbe(bearer) === 401 : true;
+  if (revResp.status === 200 && !oauth.verifyBearerHeader(bearer) && refreshRetry.status === 400 && postProbeOk) {
+    stepsPassed += 1;
+  } else {
+    failures.push("RFC 7009 refresh_token revocation failed to invalidate active access_token or block refresh.");
+  }
+  const unknownRev = await fetch(oauth.revocationEndpoint, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: "mcp_unknown_nonexistent_token" })
+  });
+  const emptyRev = await fetch(oauth.revocationEndpoint, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({})
+  });
+  if (unknownRev.status === 200 && emptyRev.status === 400) {
+    stepsPassed += 1;
+  } else {
+    failures.push(`RFC 7009 edge status mismatch (unknown=${unknownRev.status}, empty=${emptyRev.status}).`);
+  }
+  return {
+    passed: failures.length === 0,
+    stepsPassed,
+    totalSteps,
+    failures
+  };
+}
+
 // src/cli.ts
 var HELP = `vitest-mcp-conformance \u2014 Model Context Protocol wire-conformance runner (2025-11-25 default, opt-in 2026-07-28)
 
 Usage:
   vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header <Bearer ...>] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--badge badge.svg] [--har trace.har] [-o report.out]
   vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--badge badge.svg] [-o report.out]
+  vitest-mcp-conformance --oauth-revocation-self-test [--format text|json]
 `;
 var VALID_REVISIONS = /* @__PURE__ */ new Set(["2025-11-25", "2026-07-28"]);
 var VALID_FORMATS = /* @__PURE__ */ new Set(["text", "json", "sarif", "junit", "markdown"]);
@@ -3016,6 +3531,7 @@ var VALUE_FLAGS = /* @__PURE__ */ new Set([
   "-o",
   "--output"
 ]);
+var BOOLEAN_FLAGS = /* @__PURE__ */ new Set(["--oauth-revocation-self-test"]);
 function splitCommandLine(cmdLine) {
   const args = [];
   let current = "";
@@ -3072,9 +3588,12 @@ async function runCli(rawArgv) {
   }
   try {
     const flags = /* @__PURE__ */ new Map();
+    const boolFlags = /* @__PURE__ */ new Set();
     for (let i = 0; i < argv.length; i++) {
       const tok = argv[i];
-      if (VALUE_FLAGS.has(tok)) {
+      if (BOOLEAN_FLAGS.has(tok)) {
+        boolFlags.add(tok);
+      } else if (VALUE_FLAGS.has(tok)) {
         if (i + 1 >= argv.length) {
           throw new Error(`Flag ${tok} requires a value`);
         }
@@ -3087,6 +3606,24 @@ async function runCli(rawArgv) {
         throw new Error(`Unknown flag "${tok}"`);
       } else {
         throw new Error(`Unexpected positional argument "${tok}"`);
+      }
+    }
+    if (boolFlags.has("--oauth-revocation-self-test")) {
+      const format2 = flags.get("--format") ?? "text";
+      const oauth = await startMockOAuth21Server();
+      try {
+        const res = await runOAuthRevocationConformance(oauth);
+        if (format2 === "json") {
+          process.stdout.write(JSON.stringify(res, null, 2) + "\n");
+        } else {
+          process.stdout.write(
+            `OAuth 2.1 DCR + PKCE S256 + RFC 7009 Revocation Self-Test: ${res.passed ? "PASSED" : "FAILED"} (${res.stepsPassed}/${res.totalSteps})
+`
+          );
+        }
+        return res.passed ? 0 : 1;
+      } finally {
+        await oauth.close();
       }
     }
     const url = flags.get("--url");

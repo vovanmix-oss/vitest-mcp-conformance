@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { serializeJUnit } from 'ci-report-kit';
 import { formatConformanceMarkdownReport, renderConformanceBadgeSvg } from './badge.js';
 import { conformanceReportToJUnit, conformanceReportToSarif, runMcpConformance } from './conformance.js';
+import { startMockOAuth21Server } from './oauth-mock.js';
+import { runOAuthRevocationConformance } from './security-conformance.js';
 import type { McpProtocolRevision, McpTransportTarget } from './types.js';
 
 const HELP = `vitest-mcp-conformance — Model Context Protocol wire-conformance runner (2025-11-25 default, opt-in 2026-07-28)
@@ -13,6 +15,7 @@ const HELP = `vitest-mcp-conformance — Model Context Protocol wire-conformance
 Usage:
   vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header <Bearer ...>] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--badge badge.svg] [--har trace.har] [-o report.out]
   vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--badge badge.svg] [-o report.out]
+  vitest-mcp-conformance --oauth-revocation-self-test [--format text|json]
 `;
 
 const VALID_REVISIONS = new Set<string>(['2025-11-25', '2026-07-28']);
@@ -28,6 +31,7 @@ const VALUE_FLAGS = new Set([
   '-o',
   '--output',
 ]);
+const BOOLEAN_FLAGS = new Set(['--oauth-revocation-self-test']);
 
 export function splitCommandLine(cmdLine: string): string[] {
   const args: string[] = [];
@@ -88,9 +92,12 @@ export async function runCli(rawArgv: string[]): Promise<number> {
 
   try {
     const flags = new Map<string, string>();
+    const boolFlags = new Set<string>();
     for (let i = 0; i < argv.length; i++) {
       const tok = argv[i]!;
-      if (VALUE_FLAGS.has(tok)) {
+      if (BOOLEAN_FLAGS.has(tok)) {
+        boolFlags.add(tok);
+      } else if (VALUE_FLAGS.has(tok)) {
         if (i + 1 >= argv.length) {
           throw new Error(`Flag ${tok} requires a value`);
         }
@@ -103,6 +110,24 @@ export async function runCli(rawArgv: string[]): Promise<number> {
         throw new Error(`Unknown flag "${tok}"`);
       } else {
         throw new Error(`Unexpected positional argument "${tok}"`);
+      }
+    }
+
+    if (boolFlags.has('--oauth-revocation-self-test')) {
+      const format = flags.get('--format') ?? 'text';
+      const oauth = await startMockOAuth21Server();
+      try {
+        const res = await runOAuthRevocationConformance(oauth);
+        if (format === 'json') {
+          process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+        } else {
+          process.stdout.write(
+            `OAuth 2.1 DCR + PKCE S256 + RFC 7009 Revocation Self-Test: ${res.passed ? 'PASSED' : 'FAILED'} (${res.stepsPassed}/${res.totalSteps})\n`,
+          );
+        }
+        return res.passed ? 0 : 1;
+      } finally {
+        await oauth.close();
       }
     }
 

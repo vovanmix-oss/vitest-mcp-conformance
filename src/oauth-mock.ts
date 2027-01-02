@@ -14,7 +14,9 @@ export interface MockOAuth21Server {
   registerEndpoint: string;
   authorizeEndpoint: string;
   tokenEndpoint: string;
+  revocationEndpoint: string;
   verifyBearerHeader(authHeader: string | undefined, expectedResource?: string): boolean;
+  revokeToken(token: string): boolean;
   issueCodeWithPkce(input: {
     clientId: string;
     redirectUri: string;
@@ -40,6 +42,22 @@ interface AuthCodeRecord {
   resource?: string;
 }
 
+interface AccessTokenRecord {
+  grantId: string;
+  clientId: string;
+  scope: string;
+  expiresAt: number;
+  resource?: string;
+}
+
+interface RefreshTokenRecord {
+  grantId: string;
+  clientId: string;
+  scope: string;
+  expiresAt: number;
+  resource?: string;
+}
+
 const LOOPBACK_REDIRECT_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const FORBIDDEN_REDIRECT_SCHEMES = new Set([
   'javascript:',
@@ -55,13 +73,68 @@ const FORBIDDEN_REDIRECT_SCHEMES = new Set([
   'ftp:',
 ]);
 
+function parseFormOrJsonParams(raw: string): URLSearchParams | null {
+  if (raw.trim().startsWith('{')) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (typeof parsedJson !== 'object' || parsedJson === null || Array.isArray(parsedJson)) {
+      return null;
+    }
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(parsedJson as Record<string, unknown>)) {
+      if (typeof v === 'string') params.set(k, v);
+    }
+    return params;
+  }
+  return new URLSearchParams(raw);
+}
+
 export async function startMockOAuth21Server(options: MockOAuth21ServerOptions = {}): Promise<MockOAuth21Server> {
   const tokenTtlMs = options.tokenTtlMs ?? 3_600_000;
   const codeTtlMs = options.codeTtlMs ?? 300_000;
   const clients = new Map<string, RegisteredClient>();
   const authCodes = new Map<string, AuthCodeRecord>();
-  const validTokens = new Map<string, { scope: string; expiresAt: number; resource?: string }>();
+  const validTokens = new Map<string, AccessTokenRecord>();
+  const refreshTokens = new Map<string, RefreshTokenRecord>();
+  const rotatedRefreshGrants = new Map<string, { grantId: string; clientId: string }>();
   let issuerUrl = '';
+
+  const revokeGrantFamily = (grantId: string): void => {
+    for (const [atKey, atRec] of validTokens) {
+      if (atRec.grantId === grantId) {
+        validTokens.delete(atKey);
+      }
+    }
+    for (const [rtKey, rtRec] of refreshTokens) {
+      if (rtRec.grantId === grantId) {
+        refreshTokens.delete(rtKey);
+      }
+    }
+  };
+
+  const revokeTokenInternal = (token: string): boolean => {
+    const rt = refreshTokens.get(token);
+    if (rt) {
+      revokeGrantFamily(rt.grantId);
+      return true;
+    }
+    const rotated = rotatedRefreshGrants.get(token);
+    if (rotated) {
+      revokeGrantFamily(rotated.grantId);
+      rotatedRefreshGrants.delete(token);
+      return true;
+    }
+    const at = validTokens.get(token);
+    if (at) {
+      validTokens.delete(token);
+      return true;
+    }
+    return false;
+  };
 
   const issueCode = (input: {
     clientId: string;
@@ -92,10 +165,12 @@ export async function startMockOAuth21Server(options: MockOAuth21ServerOptions =
           authorization_endpoint: `${issuerUrl}/authorize`,
           token_endpoint: `${issuerUrl}/token`,
           registration_endpoint: `${issuerUrl}/register`,
+          revocation_endpoint: `${issuerUrl}/revoke`,
           response_types_supported: ['code'],
-          grant_types_supported: ['authorization_code'],
+          grant_types_supported: ['authorization_code', 'refresh_token'],
           code_challenge_methods_supported: ['S256'],
           token_endpoint_auth_methods_supported: ['none'],
+          revocation_endpoint_auth_methods_supported: ['none'],
           authorization_response_iss_parameter_supported: true,
           client_id_metadata_document_supported: true,
         });
@@ -145,7 +220,7 @@ export async function startMockOAuth21Server(options: MockOAuth21ServerOptions =
           redirect_uris: redirectUris,
           application_type: appType,
           token_endpoint_auth_method: 'none',
-          grant_types: ['authorization_code'],
+          grant_types: ['authorization_code', 'refresh_token'],
           response_types: ['code'],
         });
       }
@@ -185,29 +260,59 @@ export async function startMockOAuth21Server(options: MockOAuth21ServerOptions =
 
       if (req.method === 'POST' && url.pathname === '/token') {
         const raw = await readBody(req);
-        let params: URLSearchParams;
-        if (raw.trim().startsWith('{')) {
-          let parsedJson: unknown;
-          try {
-            parsedJson = JSON.parse(raw);
-          } catch {
-            return sendJson(res, 400, {
-              error: 'invalid_request',
-              error_description: 'Malformed JSON in token request',
-            });
-          }
-          if (typeof parsedJson !== 'object' || parsedJson === null || Array.isArray(parsedJson)) {
-            return sendJson(res, 400, { error: 'invalid_request' });
-          }
-          params = new URLSearchParams();
-          for (const [k, v] of Object.entries(parsedJson as Record<string, unknown>)) {
-            if (typeof v === 'string') params.set(k, v);
-          }
-        } else {
-          params = new URLSearchParams(raw);
+        const params = parseFormOrJsonParams(raw);
+        if (!params) {
+          return sendJson(res, 400, {
+            error: 'invalid_request',
+            error_description: 'Malformed JSON in token request',
+          });
         }
 
-        if (params.get('grant_type') !== 'authorization_code') {
+        const grantType = params.get('grant_type');
+        if (grantType === 'refresh_token') {
+          const rtKey = params.get('refresh_token') ?? '';
+          const clientId = params.get('client_id') ?? '';
+          const replayed = rotatedRefreshGrants.get(rtKey);
+          if (replayed && (!clientId || replayed.clientId === clientId)) {
+            // OAuth 2.1 §4.3.1: replay of an already-rotated public-client refresh token revokes the entire grant family
+            revokeGrantFamily(replayed.grantId);
+            rotatedRefreshGrants.delete(rtKey);
+            return sendJson(res, 400, {
+              error: 'invalid_grant',
+              error_description: 'Rotated refresh token replay detected; grant family revoked',
+            });
+          }
+          const rtRecord = refreshTokens.get(rtKey);
+          if (!rtRecord || Date.now() >= rtRecord.expiresAt || (clientId && rtRecord.clientId !== clientId)) {
+            if (rtRecord && Date.now() >= rtRecord.expiresAt) refreshTokens.delete(rtKey);
+            return sendJson(res, 400, { error: 'invalid_grant', error_description: 'Refresh token invalid or revoked' });
+          }
+          // OAuth 2.1 rotated refresh token issuance
+          refreshTokens.delete(rtKey);
+          rotatedRefreshGrants.set(rtKey, { grantId: rtRecord.grantId, clientId: rtRecord.clientId });
+          const nextAccessToken = 'mcp_at_' + randomBytes(16).toString('hex');
+          const nextRefreshToken = 'mcp_rt_' + randomBytes(16).toString('hex');
+          validTokens.set(nextAccessToken, {
+            grantId: rtRecord.grantId,
+            clientId: rtRecord.clientId,
+            scope: rtRecord.scope,
+            expiresAt: Date.now() + tokenTtlMs,
+            ...(rtRecord.resource ? { resource: rtRecord.resource } : {}),
+          });
+          refreshTokens.set(nextRefreshToken, {
+            ...rtRecord,
+            expiresAt: Date.now() + tokenTtlMs * 24,
+          });
+          return sendJson(res, 200, {
+            access_token: nextAccessToken,
+            refresh_token: nextRefreshToken,
+            token_type: 'Bearer',
+            expires_in: Math.max(1, Math.round(tokenTtlMs / 1000)),
+            scope: rtRecord.scope,
+          });
+        }
+
+        if (grantType !== 'authorization_code') {
           return sendJson(res, 400, { error: 'unsupported_grant_type' });
         }
         const code = params.get('code') ?? '';
@@ -245,19 +350,47 @@ export async function startMockOAuth21Server(options: MockOAuth21ServerOptions =
           return sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE S256 verification failed' });
         }
 
+        const grantId = 'grant_' + randomBytes(12).toString('hex');
         const accessToken = 'mcp_at_' + randomBytes(16).toString('hex');
+        const refreshToken = 'mcp_rt_' + randomBytes(16).toString('hex');
         const boundResource = requestedResource ?? record.resource;
         validTokens.set(accessToken, {
+          grantId,
+          clientId,
           scope: record.scope,
           expiresAt: Date.now() + tokenTtlMs,
           ...(boundResource ? { resource: boundResource } : {}),
         });
+        refreshTokens.set(refreshToken, {
+          grantId,
+          clientId,
+          scope: record.scope,
+          expiresAt: Date.now() + tokenTtlMs * 24,
+          ...(boundResource ? { resource: boundResource } : {}),
+        });
         return sendJson(res, 200, {
           access_token: accessToken,
+          refresh_token: refreshToken,
           token_type: 'Bearer',
           expires_in: Math.max(1, Math.round(tokenTtlMs / 1000)),
           scope: record.scope,
         });
+      }
+
+      // RFC 7009 OAuth 2.0/2.1 Token Revocation endpoint
+      if (req.method === 'POST' && url.pathname === '/revoke') {
+        const raw = await readBody(req);
+        const params = parseFormOrJsonParams(raw);
+        if (!params) {
+          return sendJson(res, 400, { error: 'invalid_request', error_description: 'Malformed revocation body' });
+        }
+        const token = (params.get('token') ?? '').trim();
+        if (!token) {
+          return sendJson(res, 400, { error: 'invalid_request', error_description: 'Missing required token parameter' });
+        }
+        revokeTokenInternal(token);
+        // RFC 7009 §2.2: authorization server responds with HTTP 200 for both revoked and unknown tokens
+        return sendJson(res, 200, {});
       }
 
       sendJson(res, 404, { error: 'not_found' });
@@ -285,6 +418,7 @@ export async function startMockOAuth21Server(options: MockOAuth21ServerOptions =
     registerEndpoint: `${issuerUrl}/register`,
     authorizeEndpoint: `${issuerUrl}/authorize`,
     tokenEndpoint: `${issuerUrl}/token`,
+    revocationEndpoint: `${issuerUrl}/revoke`,
     verifyBearerHeader(authHeader, expectedResource) {
       if (!authHeader) return false;
       const m = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
@@ -301,6 +435,7 @@ export async function startMockOAuth21Server(options: MockOAuth21ServerOptions =
       }
       return true;
     },
+    revokeToken: revokeTokenInternal,
     issueCodeWithPkce: issueCode,
     async close() {
       await new Promise<void>((resolve, reject) => {

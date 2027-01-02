@@ -1,6 +1,6 @@
 # vitest-mcp-conformance
 
-Model Context Protocol (MCP) wire-conformance test suite and CLI runner for Streamable HTTP and stdio servers (2025-11-25 default, opt-in 2026-07-28).
+Model Context Protocol (MCP) wire-conformance test suite, OAuth 2.1 DCR + PKCE S256 + RFC 7009 Token Revocation harness, elicitation human-confirmation validator, and CLI runner for Streamable HTTP and stdio servers (2025-11-25 default, opt-in 2026-07-28).
 
 ## Install
 `npm install -D vitest-mcp-conformance`
@@ -8,6 +8,13 @@ Model Context Protocol (MCP) wire-conformance test suite and CLI runner for Stre
 ## CLI
 - `vitest-mcp-conformance --url <http://127.0.0.1:8999/mcp> [--auth-header "Bearer ..."] [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [--har trace.har] [--badge badge.svg] [-o report.out]`
 - `vitest-mcp-conformance --stdio "<command and args>" [--revisions 2025-11-25,2026-07-28] [--format text|json|sarif|junit|markdown] [-o report.out]`
+- `vitest-mcp-conformance --oauth-revocation-self-test [--format text|json]`
+
+## Key Programmatic APIs
+- `runMcpConformance(target, options)` / `expect(target).toPassMcpConformance(options)` (`vitest-mcp-conformance/vitest`)
+- `startMockOAuth21Server(options)` — RFC 8414/9728 metadata, RFC 7591 DCR (`/register`), PKCE `S256` (`/authorize`, `/token`), rotated `refresh_token` replay revocation, and RFC 7009 Token Revocation (`POST /revoke` + grant-family cascade invalidation)
+- `runOAuthRevocationConformance(oauth, protectedResourceProbe?)` — 6-step OAuth 2.1 + RFC 7009 revocation lifecycle audit (`MCP#3591`)
+- `validateElicitationConfirmation(resultPayload, policy?)` — verifies `elicitation/create` interactive human attestation vs automated client/agent auto-accept (`MCP#3589`)
 
 ## Exit Codes
 - `0`: All required MCP wire-conformance checks passed.
